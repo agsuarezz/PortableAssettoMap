@@ -236,7 +236,7 @@ export default function ControlPanel({
             <span className="toggle-copy">
               <strong>Entorno 3D realista</strong>
               <span>
-                Edificios, árboles, arcenes de grava, biondas, señales y pórticos
+                Edificios reales (Catastro España / OSM), árboles, arcenes de grava, biondas, señales y pórticos
               </span>
             </span>
           </label>

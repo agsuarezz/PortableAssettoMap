@@ -26,6 +26,11 @@ const ORTHO_SOURCE_LABELS = {
   procedural: "Procedural",
 };
 
+const BUILDING_SOURCE_LABELS = {
+  catastro_es: "Catastro España",
+  overpass: "OpenStreetMap",
+};
+
 function getElevationSourceTone(source) {
   if (source === "ign_mdt05" || source === "eudem25m") return "text-ok";
   if (source === "open_meteo" || source === "open_elevation") return "text-info";
@@ -58,6 +63,7 @@ export default function JobStatusCard({ job }) {
   const orthoLabel =
     ORTHO_SOURCE_LABELS[job.ortho_source] ||
     (job.ortho_source ? String(job.ortho_source) : "—");
+  const buildingSourceLabel = BUILDING_SOURCE_LABELS[job.building_source] || "";
   const buildingCount = Number.isFinite(Number(job.building_count))
     ? Number(job.building_count)
     : 0;
@@ -185,10 +191,15 @@ export default function JobStatusCard({ job }) {
               <span className="scenery-badge__label">Entorno 3D</span>
               <div className="scenery-badge__counts">
                 <span className="scenery-chip">
-                  Edificios: <strong>{buildingCount.toLocaleString("es-ES")}</strong>
+                  <strong>{buildingCount.toLocaleString("es-ES")}</strong>
+                  <span>
+                    {buildingCount === 1 ? "edificio" : "edificios"}
+                    {buildingSourceLabel ? ` (${buildingSourceLabel})` : ""}
+                  </span>
                 </span>
                 <span className="scenery-chip">
-                  Árboles: <strong>{treeCount.toLocaleString("es-ES")}</strong>
+                  <strong>{treeCount.toLocaleString("es-ES")}</strong>
+                  <span>{treeCount === 1 ? "árbol" : "árboles"}</span>
                 </span>
               </div>
             </div>
