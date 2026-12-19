@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
@@ -22,10 +23,12 @@ try:
         save_track_spec,
         slugify_name,
     )
+    from backend.lidar_pipeline import inspect_lidar_file
     from backend.models import (
         GenerateRequest,
         HealthResponse,
         JobStatusResponse,
+        LidarUploadResponse,
         RoutePreviewRequest,
         RoutePreviewResponse,
     )
@@ -36,10 +39,12 @@ except ImportError:
         save_track_spec,
         slugify_name,
     )
+    from lidar_pipeline import inspect_lidar_file
     from models import (
         GenerateRequest,
         HealthResponse,
         JobStatusResponse,
+        LidarUploadResponse,
         RoutePreviewRequest,
         RoutePreviewResponse,
     )
@@ -63,6 +68,25 @@ def _resolve_jobs_dir() -> Path:
 
 
 JOBS_DIR: Path = _resolve_jobs_dir()
+LIDAR_UPLOAD_DIR: Path = JOBS_DIR / "lidar_uploads"
+MAX_LIDAR_UPLOAD_BYTES = 500 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+_SAFE_LIDAR_ID_RE = re.compile(r"^[a-fA-F0-9-]{8,64}$")
+
+
+def _resolve_lidar_path(lidar_id: str | None, jobs_dir: Path) -> Path | None:
+    """Safely resolve a validated lidar_id to a stored .laz/.las file."""
+    if not lidar_id:
+        return None
+    clean_id = str(lidar_id).strip()
+    if not _SAFE_LIDAR_ID_RE.match(clean_id):
+        raise ValueError("Identificador lidar_id inválido.")
+    upload_dir = (jobs_dir / "lidar_uploads").resolve()
+    for ext in (".laz", ".las"):
+        candidate = (upload_dir / f"{clean_id}{ext}").resolve()
+        if candidate.parent == upload_dir and candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"No se encontró la nube LiDAR para lidar_id={clean_id}.")
 
 
 def resolve_blender_path() -> str | None:
@@ -107,6 +131,10 @@ def _build_status_response(record: dict[str, Any]) -> JobStatusResponse:
         building_source=record.get("building_source"),
         building_count=int(record.get("building_count", 0)),
         tree_count=int(record.get("tree_count", 0)),
+        lidar_used=bool(record.get("lidar_used", False)),
+        lidar_trees_count=int(record.get("lidar_trees_count", 0)),
+        lidar_buildings_refined=int(record.get("lidar_buildings_refined", 0)),
+        max_lanes=int(record.get("max_lanes", 2)),
         error=record.get("error"),
         download_url=record.get("download_url"),
     )
@@ -152,6 +180,7 @@ def _run_generation_job(
             if payload.roundabouts is not None
             else None
         )
+        lidar_path = _resolve_lidar_path(payload.lidar_id, jobs_dir)
         spec = build_track_spec(
             name=payload.name,
             points=point_dicts,
@@ -164,9 +193,12 @@ def _run_generation_job(
             include_scenery=payload.include_scenery,
             include_ortho=payload.include_ortho,
             output_dir=job_dir,
+            lidar_path=lidar_path,
         )
         save_track_spec(spec, spec_path)
         stats = spec.get("stats") or {}
+        lidar_stats = spec.get("lidar_stats") or {}
+        lane_profile = spec.get("lane_profile") or {}
         _update_job(
             job_id,
             slug=spec["slug"],
@@ -179,6 +211,10 @@ def _run_generation_job(
             building_source=spec.get("building_source"),
             building_count=int(stats.get("building_count", 0)),
             tree_count=int(stats.get("tree_count", 0)),
+            lidar_used=bool(lidar_stats.get("used", False)),
+            lidar_trees_count=int(lidar_stats.get("trees_added", 0)),
+            lidar_buildings_refined=int(lidar_stats.get("buildings_refined", 0)),
+            max_lanes=int(lane_profile.get("max_lanes", 2)),
         )
         slug = spec["slug"]
         zip_path = job_dir / f"{slug}.zip"
@@ -306,6 +342,95 @@ def route_preview(payload: RoutePreviewRequest) -> RoutePreviewResponse:
     return RoutePreviewResponse(**result)
 
 
+@app.post("/lidar/upload", response_model=LidarUploadResponse)
+async def upload_lidar(
+    request: Request,
+    file: UploadFile = File(...),
+    ref_lat: float | None = Form(None),
+    ref_lon: float | None = Form(None),
+) -> LidarUploadResponse:
+    """Upload and inspect a LAS/LAZ point cloud file (up to 500 MB)."""
+    raw_filename = Path(file.filename or "").name
+    ext = Path(raw_filename).suffix.lower()
+    if ext not in (".las", ".laz"):
+        raise HTTPException(
+            status_code=400,
+            detail="Formato no soportado. Sube un archivo .las o .laz.",
+        )
+
+    # Allow ref_lat/ref_lon from either multipart form fields or query parameters.
+    if ref_lat is None and "ref_lat" in request.query_params:
+        try:
+            ref_lat = float(request.query_params["ref_lat"])
+        except ValueError:
+            ref_lat = None
+    if ref_lon is None and "ref_lon" in request.query_params:
+        try:
+            ref_lon = float(request.query_params["ref_lon"])
+        except ValueError:
+            ref_lon = None
+    ref_latlon: tuple[float, float] | None = (
+        (float(ref_lat), float(ref_lon))
+        if ref_lat is not None and ref_lon is not None
+        else None
+    )
+
+    # Resolve dynamically from JOBS_DIR so monkeypatching works hermetically in tests.
+    upload_dir = JOBS_DIR / "lidar_uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    lidar_id = str(uuid.uuid4())
+    dest_path = upload_dir / f"{lidar_id}{ext}"
+
+    total_bytes = 0
+    try:
+        with dest_path.open("wb") as out_fh:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_LIDAR_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="El archivo LiDAR supera el límite máximo de 500 MB.",
+                    )
+                out_fh.write(chunk)
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Error al guardar el archivo LiDAR: {exc}",
+        ) from exc
+    finally:
+        await file.close()
+
+    if total_bytes == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="El archivo LiDAR está vacío.")
+
+    try:
+        info = inspect_lidar_file(dest_path, ref_latlon=ref_latlon)
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Archivo LAS/LAZ inválido o corrupto: {exc}",
+        ) from exc
+
+    return LidarUploadResponse(
+        lidar_id=lidar_id,
+        filename=raw_filename,
+        point_count=int(info["point_count"]),
+        detected_crs=str(info["detected_crs"]),
+        has_rgb=bool(info["has_rgb"]),
+        classes=dict(info["classes"]),
+        bounds_wgs84=dict(info["bounds_wgs84"]),
+    )
+
+
 @app.post("/generate", response_model=JobStatusResponse, status_code=202)
 def generate_track(payload: GenerateRequest) -> JobStatusResponse:
     """Enqueue an asynchronous track-generation job and return its initial status."""
@@ -328,6 +453,10 @@ def generate_track(payload: GenerateRequest) -> JobStatusResponse:
         "building_source": None,
         "building_count": 0,
         "tree_count": 0,
+        "lidar_used": False,
+        "lidar_trees_count": 0,
+        "lidar_buildings_refined": 0,
+        "max_lanes": 2,
         "error": None,
         "download_url": None,
         "zip_path": None,

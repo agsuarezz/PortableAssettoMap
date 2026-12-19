@@ -48,7 +48,8 @@ CATASTRO_MAX_DIST_M = 95.0
 CATASTRO_ROAD_CLEARANCE_PAD_M = 3.5
 CATASTRO_FLOOR_HEIGHT_M = 3.1
 CATASTRO_MAX_BUILDING_HEIGHT_M = 32.0
-CATASTRO_MIN_AREA_M2 = 4.0
+CATASTRO_MIN_AREA_M2 = 12.0
+CATASTRO_MIN_COMPACTNESS = 0.12
 CATASTRO_MAX_FOOTPRINT_VERTS = 24
 CATASTRO_MIN_EDGE_M = 0.4
 
@@ -834,6 +835,19 @@ def _polygon_area_2d(poly: Sequence[tuple[float, float]]) -> float:
     return abs(0.5 * area2)
 
 
+def _polygon_perimeter_2d(poly: Sequence[tuple[float, float]]) -> float:
+    """Return 2D perimeter of a closed polygon."""
+    n = len(poly)
+    if n < 2:
+        return 0.0
+    perim = 0.0
+    j = n - 1
+    for i in range(n):
+        perim += math.hypot(poly[i][0] - poly[j][0], poly[i][1] - poly[j][1])
+        j = i
+    return perim
+
+
 def _simplify_footprint(
     poly: Sequence[tuple[float, float]],
     min_edge_m: float = CATASTRO_MIN_EDGE_M,
@@ -974,6 +988,16 @@ def parse_catastro_gml_buildings(xml_bytes: bytes) -> list[dict[str, Any]]:
         if len(latlon) < 3:
             continue
 
+        skip_part = False
+        for child in elem.iter():
+            if _xml_local_name(child.tag) == "conditionOfConstruction":
+                cond_text = (child.text or "").strip().lower()
+                if "ruin" in cond_text or "demolished" in cond_text:
+                    skip_part = True
+                    break
+        if skip_part:
+            continue
+
         height_m = DEFAULT_BUILDING_HEIGHT_M
         for child in elem.iter():
             if _xml_local_name(child.tag) == "numberOfFloorsAboveGround":
@@ -981,7 +1005,10 @@ def parse_catastro_gml_buildings(xml_bytes: bytes) -> list[dict[str, Any]]:
                 if raw_floors:
                     try:
                         floors = float(raw_floors)
-                        if math.isfinite(floors) and floors > 0.0:
+                        if math.isfinite(floors):
+                            if floors <= 0.0:
+                                skip_part = True
+                                break
                             height_m = max(
                                 MIN_BUILDING_HEIGHT_M,
                                 min(
@@ -992,6 +1019,8 @@ def parse_catastro_gml_buildings(xml_bytes: bytes) -> list[dict[str, Any]]:
                     except ValueError:
                         pass
                 break
+        if skip_part:
+            continue
 
         buildings.append(
             {
@@ -1126,7 +1155,14 @@ def fetch_catastro_buildings(
             min_edge_m=CATASTRO_MIN_EDGE_M,
             max_verts=CATASTRO_MAX_FOOTPRINT_VERTS,
         )
-        if len(poly) < 3 or _polygon_area_2d(poly) < CATASTRO_MIN_AREA_M2:
+        if len(poly) < 3:
+            continue
+        area_m2 = _polygon_area_2d(poly)
+        perim_m = _polygon_perimeter_2d(poly)
+        if area_m2 < CATASTRO_MIN_AREA_M2 or perim_m <= 1e-6:
+            continue
+        compactness = (4.0 * math.pi * area_m2) / (perim_m * perim_m)
+        if compactness < CATASTRO_MIN_COMPACTNESS:
             continue
 
         cx = sum(p[0] for p in poly) / len(poly)
@@ -1626,6 +1662,87 @@ def fetch_scenery_with_source(
         "street_lamps": street_lamps,
     }
     return scenery, building_source
+
+
+def assign_building_styles_from_ortho(
+    buildings: Sequence[dict[str, Any]],
+    terrain_grid: dict[str, Any] | None,
+    ortho_image_path: str | Path | None,
+) -> list[dict[str, Any]]:
+    """Classify each building's roof/facade style from orthophoto median RGB + area.
+
+    Styles: ``"industrial_slate"``, ``"terracotta_warm"``, or ``"canarian_white"``.
+    Row 0 of ``ortho_image_path`` corresponds to North (``origin_y + height_m``).
+    Falls back to deterministic area/id styling when no orthophoto is available.
+    """
+    if not buildings:
+        return []
+
+    ortho_arr: np.ndarray | None = None
+    if ortho_image_path is not None and terrain_grid is not None:
+        img_path = Path(ortho_image_path)
+        if img_path.is_file():
+            try:
+                with Image.open(img_path) as im:
+                    ortho_arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+            except Exception:
+                ortho_arr = None
+
+    has_grid = (
+        ortho_arr is not None
+        and ortho_arr.ndim == 3
+        and ortho_arr.shape[0] > 0
+        and ortho_arr.shape[1] > 0
+        and terrain_grid is not None
+    )
+    if has_grid and terrain_grid is not None and ortho_arr is not None:
+        ox = float(terrain_grid["origin_x"])
+        oy = float(terrain_grid["origin_y"])
+        grid_w = max(1e-6, float(terrain_grid["width_m"]))
+        grid_h = max(1e-6, float(terrain_grid["height_m"]))
+        img_h, img_w = ortho_arr.shape[0], ortho_arr.shape[1]
+
+    styled: list[dict[str, Any]] = []
+    for idx, bldg in enumerate(buildings):
+        item = dict(bldg)
+        fp = item.get("footprint") or []
+        poly = [(float(p["x"]), float(p["y"])) for p in fp]
+        area_m2 = _polygon_area_2d(poly) if len(poly) >= 3 else 0.0
+
+        style = "canarian_white"
+        if area_m2 > 380.0:
+            style = "industrial_slate"
+        elif has_grid and ortho_arr is not None and poly:
+            cx = sum(p[0] for p in poly) / len(poly)
+            cy = sum(p[1] for p in poly) / len(poly)
+            col = int(round(((cx - ox) / grid_w) * float(img_w - 1)))
+            row = int(round((1.0 - (cy - oy) / grid_h) * float(img_h - 1)))
+            col = max(0, min(img_w - 1, col))
+            row = max(0, min(img_h - 1, row))
+            r0 = max(0, row - 2)
+            r1 = min(img_h, row + 3)
+            c0 = max(0, col - 2)
+            c1 = min(img_w, col + 3)
+            patch = ortho_arr[r0:r1, c0:c1, :].reshape(-1, 3)
+            med_rgb = np.median(patch, axis=0)
+            r_val, g_val, b_val = float(med_rgb[0]), float(med_rgb[1]), float(med_rgb[2])
+            spread = max(r_val, g_val, b_val) - min(r_val, g_val, b_val)
+            mean_val = (r_val + g_val + b_val) / 3.0
+            if spread < 18.0 and 110.0 < mean_val < 195.0:
+                style = "industrial_slate"
+            elif r_val > b_val + 16.0:
+                style = "terracotta_warm"
+            else:
+                style = "canarian_white"
+        else:
+            bid = str(item.get("id") or idx)
+            digest = sum(ord(ch) for ch in bid) + idx
+            style = "terracotta_warm" if (digest % 3 == 0) else "canarian_white"
+
+        item["style"] = style
+        styled.append(item)
+
+    return styled
 
 
 def fetch_osm_scenery(

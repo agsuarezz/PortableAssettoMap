@@ -7,6 +7,7 @@ import json
 import math
 import re
 import unicodedata
+from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -21,7 +22,9 @@ from scipy.interpolate import (
 )
 
 try:
+    from backend.lidar_pipeline import process_lidar_for_track
     from backend.scenery_pipeline import (
+        assign_building_styles_from_ortho,
         build_terrain_grid,
         fetch_osm_scenery,
         fetch_scenery_with_source,
@@ -29,7 +32,9 @@ try:
         make_terrain_grid_sampler,
     )
 except ImportError:
+    from lidar_pipeline import process_lidar_for_track
     from scenery_pipeline import (
+        assign_building_styles_from_ortho,
         build_terrain_grid,
         fetch_osm_scenery,
         fetch_scenery_with_source,
@@ -1294,12 +1299,53 @@ def _geometry_changed(
     return False
 
 
-def fetch_osrm_route(
-    waypoints: Sequence[Any], timeout: float = OSRM_TIMEOUT_S
-) -> tuple[list[tuple[float, float]], list[dict[str, Any]]] | None:
-    """Fetch a road-following driving route and roundabout steps from OSRM.
+_HIGHWAY_REF_MULTILANE_RE = re.compile(
+    r"(?:^|[\s;/,])(?:GC-1|TF-1|AP-\d+|A-\d+|M-\d+)\b",
+    re.IGNORECASE,
+)
+LANE_TRANSITION_HALF_WINDOW_M = 12.5
 
-    Returns ``(route_latlon, roundabout_steps)`` or ``None`` on any failure.
+
+def _extract_osrm_step_lanes(step: dict[str, Any]) -> int:
+    """Infer lane count in [1, 4] from an OSRM step's intersections, ref, or name."""
+    max_inter_lanes = 0
+    for inter in step.get("intersections") or []:
+        if not isinstance(inter, dict):
+            continue
+        lanes_arr = inter.get("lanes")
+        if isinstance(lanes_arr, list) and len(lanes_arr) > max_inter_lanes:
+            max_inter_lanes = len(lanes_arr)
+        classes = inter.get("classes") or []
+        if isinstance(classes, list) and any(
+            str(c).lower() in ("motorway", "trunk") for c in classes
+        ):
+            if max_inter_lanes == 0:
+                max_inter_lanes = 3
+
+    if max_inter_lanes > 0:
+        return max(1, min(4, int(max_inter_lanes)))
+
+    ref = str(step.get("ref") or "").strip()
+    if ref and _HIGHWAY_REF_MULTILANE_RE.search(ref):
+        return 3
+
+    name = str(step.get("name") or "").strip().lower()
+    if any(tok in name for tok in ("pista ", "camino ", "sendero ", "track", "service")):
+        return 1
+
+    return 2
+
+
+def fetch_osrm_route_with_lanes(
+    waypoints: Sequence[Any], timeout: float = OSRM_TIMEOUT_S
+) -> tuple[
+    list[tuple[float, float]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+] | None:
+    """Fetch road-following route, roundabout steps, and per-step lane segments from OSRM.
+
+    Returns ``(route_latlon, roundabout_steps, step_lane_segments)`` or ``None`` on failure.
     """
     try:
         parsed = [_extract_lat_lon(p) for p in waypoints]
@@ -1337,6 +1383,7 @@ def fetch_osrm_route(
         ]
 
         roundabout_steps: list[dict[str, Any]] = []
+        step_lane_segments: list[dict[str, Any]] = []
         for leg in primary.get("legs") or []:
             for step in leg.get("steps") or []:
                 maneuver = step.get("maneuver") or {}
@@ -1344,9 +1391,136 @@ def fetch_osrm_route(
                 if mtype in OSRM_ROUNDABOUT_MANEUVER_TYPES:
                     roundabout_steps.append(step)
 
-        return route_latlon, roundabout_steps
+                lanes = _extract_osrm_step_lanes(step)
+                step_pts: list[tuple[float, float]] = []
+                geom = step.get("geometry")
+                if isinstance(geom, dict):
+                    s_coords = geom.get("coordinates")
+                    if isinstance(s_coords, list):
+                        for coord in s_coords:
+                            if isinstance(coord, (list, tuple)) and len(coord) >= 2:
+                                step_pts.append((float(coord[1]), float(coord[0])))
+                if not step_pts:
+                    loc = maneuver.get("location")
+                    if isinstance(loc, (list, tuple)) and len(loc) >= 2:
+                        step_pts.append((float(loc[1]), float(loc[0])))
+                if step_pts:
+                    step_lane_segments.append({"latlon": step_pts, "lanes": lanes})
+
+        return route_latlon, roundabout_steps, step_lane_segments
     except Exception:
         return None
+
+
+def fetch_osrm_route(
+    waypoints: Sequence[Any], timeout: float = OSRM_TIMEOUT_S
+) -> tuple[list[tuple[float, float]], list[dict[str, Any]]] | None:
+    """Fetch a road-following driving route and roundabout steps from OSRM.
+
+    Returns ``(route_latlon, roundabout_steps)`` or ``None`` on any failure.
+    """
+    result = fetch_osrm_route_with_lanes(waypoints, timeout=timeout)
+    if result is None:
+        return None
+    route_latlon, roundabout_steps, _ = result
+    return route_latlon, roundabout_steps
+
+
+_DEFAULT_FETCH_OSRM_ROUTE = fetch_osrm_route
+
+
+def _target_width_for_lanes(lanes: int, base_road_width: float) -> float:
+    """Map lane count (1..4) to target asphalt carriageway width in meters."""
+    if lanes <= 1:
+        return max(4.5, float(base_road_width) * 0.72)
+    if lanes == 2:
+        return float(base_road_width)
+    if lanes == 3:
+        return max(float(base_road_width), 10.5)
+    return max(float(base_road_width), 13.5)
+
+
+def _smooth_lane_widths(
+    s_vals: np.ndarray,
+    raw_widths: np.ndarray,
+    half_window_m: float = LANE_TRANSITION_HALF_WINDOW_M,
+) -> np.ndarray:
+    """Apply C1-smooth Hann cosine ramp (~25 m total span) across width transitions."""
+    n = raw_widths.size
+    if n < 2 or half_window_m <= 0.0:
+        return raw_widths.copy()
+    if float(np.max(raw_widths) - np.min(raw_widths)) <= 1e-6:
+        return raw_widths.copy()
+
+    out = np.empty(n, dtype=float)
+    for i in range(n):
+        d = np.abs(s_vals - s_vals[i])
+        mask = d < half_window_m
+        if not np.any(mask):
+            out[i] = raw_widths[i]
+            continue
+        w = 0.5 * (1.0 + np.cos(math.pi * d[mask] / half_window_m))
+        w_sum = float(np.sum(w))
+        out[i] = float(np.sum(w * raw_widths[mask]) / w_sum) if w_sum > 1e-12 else raw_widths[i]
+    return out
+
+
+def _map_lanes_and_widths_to_stations(
+    x_new: np.ndarray,
+    y_new: np.ndarray,
+    s_horiz: np.ndarray,
+    origin_ll: dict[str, float],
+    lane_segments: Sequence[dict[str, Any]] | None,
+    road_width: float,
+) -> tuple[list[int], list[float]]:
+    """Assign per-station lane counts (1..4) and cosine-ramped widths (m)."""
+    n = len(x_new)
+    if n == 0:
+        return [], []
+
+    if not lane_segments:
+        lanes_arr = np.full(n, 2, dtype=int)
+        widths = np.full(n, float(road_width), dtype=float)
+        return lanes_arr.tolist(), widths.tolist()
+
+    seg_xs: list[float] = []
+    seg_ys: list[float] = []
+    seg_lanes: list[int] = []
+    origin_lat = float(origin_ll["lat"])
+    origin_lon = float(origin_ll["lon"])
+    for seg in lane_segments:
+        l_val = max(1, min(4, int(seg.get("lanes", 2))))
+        for lat, lon in seg.get("latlon") or []:
+            px, py = _project_point_to_local(float(lat), float(lon), origin_lat, origin_lon)
+            seg_xs.append(px)
+            seg_ys.append(py)
+            seg_lanes.append(l_val)
+
+    if not seg_xs:
+        lanes_arr = np.full(n, 2, dtype=int)
+        widths = np.full(n, float(road_width), dtype=float)
+        return lanes_arr.tolist(), widths.tolist()
+
+    sx = np.asarray(seg_xs, dtype=float)
+    sy = np.asarray(seg_ys, dtype=float)
+    sl = np.asarray(seg_lanes, dtype=int)
+
+    lanes_arr = np.full(n, 2, dtype=int)
+    chunk_size = 256
+    for start in range(0, n, chunk_size):
+        end = min(n, start + chunk_size)
+        d2 = (x_new[start:end, None] - sx[None, :]) ** 2 + (
+            y_new[start:end, None] - sy[None, :]
+        ) ** 2
+        nearest = np.argmin(d2, axis=1)
+        lanes_arr[start:end] = sl[nearest]
+
+    raw_widths = np.asarray(
+        [_target_width_for_lanes(int(lv), road_width) for lv in lanes_arr],
+        dtype=float,
+    )
+    smooth_widths = _smooth_lane_widths(s_horiz, raw_widths, LANE_TRANSITION_HALF_WINDOW_M)
+    return lanes_arr.tolist(), smooth_widths.tolist()
 
 
 def _extract_roundabouts_from_osrm_steps(
@@ -1755,10 +1929,12 @@ def build_track_spec(
     include_scenery: bool = True,
     include_ortho: bool = True,
     output_dir: str | Path | None = None,
+    lidar_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run the full GIS pipeline and produce a Contract V3 ``track_spec`` dictionary."""
+    """Run the full GIS pipeline and produce a Contract V5 ``track_spec`` dictionary."""
     clean_name = str(name or "").strip() or "Custom Track"
     slug = slugify_name(clean_name)
+    lane_segments: list[dict[str, Any]] = []
 
     if offline_demo:
         latlon_points = list(DEMO_TOUGE_POINTS)
@@ -1781,16 +1957,46 @@ def build_track_spec(
             raise ValueError(
                 "Se requieren al menos 2 puntos cuando offline_demo es False."
             )
-        preview = preview_route(points, snap_to_road=True, offline_demo=False)
-        latlon_points = [_extract_lat_lon(p) for p in preview["geometry"]]
-        routing_source = str(preview["routing_source"])
-        if roundabouts is not None:
-            raw_roundabouts = [
-                _normalize_roundabout_input(rb, idx)
-                for idx, rb in enumerate(roundabouts)
-            ]
+        if fetch_osrm_route is _DEFAULT_FETCH_OSRM_ROUTE:
+            osrm_full = fetch_osrm_route_with_lanes(points)
+            if osrm_full is not None and len(osrm_full[0]) >= 2:
+                latlon_points, osrm_steps, lane_segments = osrm_full
+                routing_source = "osrm"
+                if roundabouts is not None:
+                    raw_roundabouts = [
+                        _normalize_roundabout_input(rb, idx)
+                        for idx, rb in enumerate(roundabouts)
+                    ]
+                else:
+                    raw_roundabouts = detect_roundabouts_overpass(latlon_points)
+                    if not raw_roundabouts and osrm_steps:
+                        raw_roundabouts = _extract_roundabouts_from_osrm_steps(
+                            osrm_steps, latlon_points
+                        )
+            else:
+                preview = preview_route(points, snap_to_road=True, offline_demo=False)
+                latlon_points = [_extract_lat_lon(p) for p in preview["geometry"]]
+                routing_source = str(preview["routing_source"])
+                raw_roundabouts = (
+                    [
+                        _normalize_roundabout_input(rb, idx)
+                        for idx, rb in enumerate(roundabouts)
+                    ]
+                    if roundabouts is not None
+                    else preview["roundabouts"]
+                )
         else:
-            raw_roundabouts = preview["roundabouts"]
+            preview = preview_route(points, snap_to_road=True, offline_demo=False)
+            latlon_points = [_extract_lat_lon(p) for p in preview["geometry"]]
+            routing_source = str(preview["routing_source"])
+            raw_roundabouts = (
+                [
+                    _normalize_roundabout_input(rb, idx)
+                    for idx, rb in enumerate(roundabouts)
+                ]
+                if roundabouts is not None
+                else preview["roundabouts"]
+            )
     else:
         if not points or len(points) < 2:
             raise ValueError(
@@ -1949,6 +2155,25 @@ def build_track_spec(
             }
         )
 
+    station_lanes, station_widths = _map_lanes_and_widths_to_stations(
+        x_new=x_new,
+        y_new=y_new,
+        s_horiz=s_horiz,
+        origin_ll=origin_ll,
+        lane_segments=lane_segments,
+        road_width=float(road_width),
+    )
+    if station_lanes:
+        lane_counts = Counter(station_lanes)
+        dominant_lanes = int(lane_counts.most_common(1)[0][0])
+        lane_profile: dict[str, int] = {
+            "min_lanes": int(min(station_lanes)),
+            "max_lanes": int(max(station_lanes)),
+            "dominant_lanes": dominant_lanes,
+        }
+    else:
+        lane_profile = {"min_lanes": 2, "max_lanes": 2, "dominant_lanes": 2}
+
     point_dicts: list[dict[str, float]] = []
     for i in range(len(x_new)):
         point_dicts.append(
@@ -1959,6 +2184,13 @@ def build_track_spec(
                 "distance": 0.0 if i == 0 else round(_finite_or_zero(dist[i]), 4),
                 "heading": round(_finite_or_zero(heading[i]), 6),
                 "grade": round(_finite_or_zero(grade[i]), 6),
+                "lanes": int(station_lanes[i]) if i < len(station_lanes) else 2,
+                "width": round(
+                    _finite_or_zero(
+                        station_widths[i] if i < len(station_widths) else float(road_width)
+                    ),
+                    3,
+                ),
             }
         )
 
@@ -2007,6 +2239,54 @@ def build_track_spec(
             offline_demo=offline_demo,
         )
 
+    lidar_stats: dict[str, Any] = {
+        "used": False,
+        "detected_crs": None,
+        "ground_points": 0,
+        "buildings_refined": 0,
+        "trees_added": 0,
+    }
+    if lidar_path is not None and Path(lidar_path).is_file():
+        lidar_result = process_lidar_for_track(
+            laz_path=lidar_path,
+            points=point_dicts,
+            origin_ll=origin_full,
+            terrain_grid=terrain_grid,
+            buildings=scenery["buildings"] if scenery is not None else [],
+            trees=scenery["trees"] if scenery is not None else [],
+            roundabouts=projected_roundabouts,
+            road_width=float(road_width),
+            shoulder_width=float(shoulder_width),
+        )
+        if lidar_result.get("used"):
+            terrain_grid = lidar_result["terrain_grid"]
+            if scenery is not None:
+                scenery["buildings"] = lidar_result["buildings"]
+                scenery["trees"] = lidar_result["trees"]
+            lidar_stats = {
+                "used": True,
+                "detected_crs": lidar_result.get("detected_crs"),
+                "ground_points": int(lidar_result.get("ground_points", 0)),
+                "buildings_refined": int(lidar_result.get("buildings_refined", 0)),
+                "trees_added": int(lidar_result.get("trees_added", 0)),
+            }
+
+    if scenery is not None and scenery.get("buildings"):
+        ortho_path_for_styles: Path | None = None
+        if (
+            output_dir is not None
+            and terrain_grid is not None
+            and terrain_grid.get("ortho_image_path")
+        ):
+            ortho_path_for_styles = Path(output_dir) / str(
+                terrain_grid["ortho_image_path"]
+            )
+        scenery["buildings"] = assign_building_styles_from_ortho(
+            buildings=scenery["buildings"],
+            terrain_grid=terrain_grid,
+            ortho_image_path=ortho_path_for_styles,
+        )
+
     dz_steps = np.diff(z_rel)
     elevation_gain = float(np.sum(dz_steps[dz_steps > 0.0]))
     stats = {
@@ -2037,6 +2317,8 @@ def build_track_spec(
         "elevation_source": elevation_source,
         "ortho_source": ortho_source,
         "building_source": building_source,
+        "lane_profile": lane_profile,
+        "lidar_stats": lidar_stats,
         "roundabouts": projected_roundabouts,
         "points": point_dicts,
     }
