@@ -52,6 +52,50 @@ CHEVRON_MATERIAL_NAME = "SIGN_chevron"
 LAMP_MATERIAL_NAME = "LAMP_metal"
 GANTRY_MATERIAL_NAME = "GANTRY_banner"
 
+LANE_MESH_AND_MATERIAL: dict[int, tuple[str, str]] = {
+    1: ("1ROAD_asphalt_1lane", "ROAD_asphalt_1lane"),
+    2: (ROAD_MESH_NAME, ROAD_MATERIAL_NAME),
+    3: ("1ROAD_asphalt_3lane", "ROAD_asphalt_3lane"),
+    4: ("1ROAD_asphalt_4lane", "ROAD_asphalt_4lane"),
+}
+
+BUILDING_STYLE_SPECS: dict[
+    str,
+    tuple[
+        str,
+        str,
+        tuple[float, float, float, float],
+        str,
+        str,
+        tuple[float, float, float, float],
+    ],
+] = {
+    "canarian_white": (
+        BUILDING_WALL_MESH_NAME,
+        BUILDING_WALL_MATERIAL_NAME,
+        (0.82, 0.78, 0.70, 1.0),
+        BUILDING_ROOF_MESH_NAME,
+        BUILDING_ROOF_MATERIAL_NAME,
+        (0.30, 0.30, 0.31, 1.0),
+    ),
+    "terracotta_warm": (
+        "1WALL_buildings_warm",
+        "BUILDING_wall_warm",
+        (0.75, 0.54, 0.37, 1.0),
+        "ROOF_buildings_tile",
+        "BUILDING_roof_tile",
+        (0.60, 0.32, 0.22, 1.0),
+    ),
+    "industrial_slate": (
+        "1WALL_buildings_ind",
+        "BUILDING_wall_ind",
+        (0.56, 0.58, 0.60, 1.0),
+        "ROOF_buildings_ind",
+        "BUILDING_roof_ind",
+        (0.33, 0.36, 0.40, 1.0),
+    ),
+}
+
 EMPTY_HEIGHT_ABOVE_ROAD = 0.8
 ROUNDABOUT_SEGMENTS = 48
 CORRIDOR_MASK_RADIUS_M = 160.0
@@ -105,8 +149,54 @@ def load_spec(spec_path: Path) -> dict[str, Any]:
     return spec
 
 
+def _station_width(p: dict[str, Any], default_road_width: float) -> float:
+    """Return clamped per-station road width in meters (>= 3.0)."""
+    raw = p.get("width", default_road_width)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = float(default_road_width)
+    if not math.isfinite(val):
+        val = float(default_road_width)
+    return max(val, 3.0)
+
+
+def _station_lanes(p: dict[str, Any]) -> int:
+    """Return clamped per-station lane count in [1, 4] (default 2)."""
+    raw = p.get("lanes", 2)
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        val = 2
+    return max(1, min(4, val))
+
+
+def _sample_station_width(
+    points: list[dict[str, float]],
+    target_distance: float,
+    default_road_width: float,
+) -> float:
+    """Linearly interpolate road width at a target longitudinal distance."""
+    if not points:
+        return max(float(default_road_width), 3.0)
+    if target_distance <= points[0]["distance"]:
+        return _station_width(points[0], default_road_width)
+    if target_distance >= points[-1]["distance"]:
+        return _station_width(points[-1], default_road_width)
+    for i in range(len(points) - 1):
+        d0 = points[i]["distance"]
+        d1 = points[i + 1]["distance"]
+        if d0 <= target_distance <= d1:
+            span = max(d1 - d0, 1e-6)
+            t = (target_distance - d0) / span
+            w0 = _station_width(points[i], default_road_width)
+            w1 = _station_width(points[i + 1], default_road_width)
+            return w0 + (w1 - w0) * t
+    return _station_width(points[-1], default_road_width)
+
+
 def normalize_points(raw_points: list[dict[str, Any]]) -> list[dict[str, float]]:
-    """Normalize point dicts and fill optional derived fields."""
+    """Normalize point dicts and fill optional derived fields (including width & lanes)."""
     pts: list[dict[str, float]] = []
     cum_dist = 0.0
     prev_x = 0.0
@@ -128,18 +218,30 @@ def normalize_points(raw_points: list[dict[str, Any]]) -> list[dict[str, float]]
         heading = float(p["heading"]) if "heading" in p and p["heading"] is not None else None
         grade = float(p["grade"]) if "grade" in p and p["grade"] is not None else None
 
-        pts.append(
-            {
-                "x": x,
-                "y": y,
-                "z": z,
-                "distance": dist,
-                "heading": heading if heading is not None else 0.0,
-                "has_heading": 1.0 if heading is not None else 0.0,
-                "grade": grade if grade is not None else 0.0,
-                "has_grade": 1.0 if grade is not None else 0.0,
-            }
-        )
+        pt_dict: dict[str, float] = {
+            "x": x,
+            "y": y,
+            "z": z,
+            "distance": dist,
+            "heading": heading if heading is not None else 0.0,
+            "has_heading": 1.0 if heading is not None else 0.0,
+            "grade": grade if grade is not None else 0.0,
+            "has_grade": 1.0 if grade is not None else 0.0,
+        }
+        if "width" in p and p["width"] is not None:
+            try:
+                w_val = float(p["width"])
+                if math.isfinite(w_val):
+                    pt_dict["width"] = max(w_val, 3.0)
+            except (TypeError, ValueError):
+                pass
+        if "lanes" in p and p["lanes"] is not None:
+            try:
+                pt_dict["lanes"] = float(max(1, min(4, int(round(float(p["lanes"]))))))
+            except (TypeError, ValueError):
+                pass
+
+        pts.append(pt_dict)
         prev_x, prev_y, prev_z = x, y, z
 
     # Backfill missing headings/grades from finite differences.
@@ -318,7 +420,6 @@ def build_shoulder_mesh(
     roundabouts: list[dict[str, float]] | None = None,
 ) -> bpy.types.Object:
     """Build drivable gravel shoulder strips flanking both sides of the asphalt ribbon."""
-    half_w = road_width * 0.5
     shoulder_w = max(shoulder_width, 0.5)
     safe_shoulder = max(shoulder_w, 1.0)
 
@@ -340,6 +441,7 @@ def build_shoulder_mesh(
     def _add_strip(side_sign: float) -> None:
         base_v = len(vertices)
         for p, right in zip(points, rights):
+            half_w = _station_width(p, road_width) * 0.5
             center = Vector((p["x"], p["y"], p["z"]))
             dist = p["distance"]
             inner_pt = center + right * (side_sign * half_w)
@@ -379,42 +481,95 @@ def build_road_mesh(
     points: list[dict[str, float]],
     rights: list[Vector],
     road_width: float,
-) -> bpy.types.Object:
-    """Build the drivable asphalt ribbon mesh named 1ROAD_asphalt."""
-    half_w = road_width * 0.5
-    safe_width = max(road_width, 0.5)
+) -> list[bpy.types.Object]:
+    """Build variable-width drivable asphalt ribbon mesh(es) grouped by lane count.
 
-    vertices: list[tuple[float, float, float]] = []
-    uvs: list[tuple[float, float]] = []
-    faces: list[tuple[int, int, int, int]] = []
+    Always guarantees a mesh named ``1ROAD_asphalt`` exists (holding 2-lane quads,
+    or the dominant lane count when zero 2-lane segments are present). Non-2-lane
+    segments emit ``1ROAD_asphalt_1lane``, ``1ROAD_asphalt_3lane``, and/or
+    ``1ROAD_asphalt_4lane``.
+    """
+    n_pts = len(points)
+    left_pts: list[tuple[float, float, float]] = []
+    right_pts: list[tuple[float, float, float]] = []
+    v_coords: list[float] = []
+    widths: list[float] = [_station_width(p, road_width) for p in points]
 
-    for p, right in zip(points, rights):
+    running_v = 0.0
+    for i, (p, right) in enumerate(zip(points, rights)):
+        w_i = widths[i]
+        half_w = w_i * 0.5
         center = Vector((p["x"], p["y"], p["z"]))
         left_pt = center - right * half_w
         right_pt = center + right * half_w
-        v_coord = p["distance"] / safe_width
+        left_pts.append((left_pt.x, left_pt.y, left_pt.z))
+        right_pts.append((right_pt.x, right_pt.y, right_pt.z))
+        if i == 0:
+            running_v = p["distance"] / max(w_i, 0.5)
+        else:
+            ds = max(p["distance"] - points[i - 1]["distance"], 0.0)
+            avg_w = max(0.5 * (widths[i - 1] + w_i), 0.5)
+            running_v += ds / avg_w
+        v_coords.append(running_v)
 
-        vertices.append((left_pt.x, left_pt.y, left_pt.z))
-        uvs.append((0.0, v_coord))
+    segments_by_lanes: dict[int, list[int]] = {}
+    for seg_i in range(n_pts - 1):
+        lanes = _station_lanes(points[seg_i])
+        segments_by_lanes.setdefault(lanes, []).append(seg_i)
 
-        vertices.append((right_pt.x, right_pt.y, right_pt.z))
-        uvs.append((1.0, v_coord))
+    if not segments_by_lanes:
+        return []
 
-    # Build quad faces with upward-pointing (+Z) normals (CCW when viewed from above).
-    for i in range(len(points) - 1):
-        l0 = i * 2
-        r0 = l0 + 1
-        l1 = (i + 1) * 2
-        r1 = l1 + 1
-        faces.append((l0, r0, r1, l1))
-
-    mat = create_principled_material(
-        ROAD_MATERIAL_NAME,
-        base_color=(0.11, 0.115, 0.125, 1.0),
-        roughness=0.78,
-        specular=0.22,
+    # Always ensure 1ROAD_asphalt exists (prefer 2-lane group, else dominant lane count).
+    primary_lanes = (
+        2
+        if 2 in segments_by_lanes
+        else max(segments_by_lanes.keys(), key=lambda l: (len(segments_by_lanes[l]), -abs(l - 2)))
     )
-    return _build_mesh_object(ROAD_MESH_NAME, vertices, faces, uvs, mat)
+
+    ordered_lanes = [primary_lanes] + sorted(l for l in segments_by_lanes.keys() if l != primary_lanes)
+    created_objs: list[bpy.types.Object] = []
+
+    for lanes in ordered_lanes:
+        seg_indices = segments_by_lanes[lanes]
+        default_mesh_name, mat_name = LANE_MESH_AND_MATERIAL.get(
+            lanes, (ROAD_MESH_NAME, ROAD_MATERIAL_NAME)
+        )
+        mesh_name = ROAD_MESH_NAME if lanes == primary_lanes else default_mesh_name
+
+        vertices: list[tuple[float, float, float]] = []
+        uvs: list[tuple[float, float]] = []
+        faces: list[tuple[int, int, int, int]] = []
+        station_pair_cache: dict[int, tuple[int, int]] = {}
+
+        def _get_station_pair(idx: int) -> tuple[int, int]:
+            pair = station_pair_cache.get(idx)
+            if pair is not None:
+                return pair
+            l_idx = len(vertices)
+            r_idx = l_idx + 1
+            vertices.append(left_pts[idx])
+            uvs.append((0.0, v_coords[idx]))
+            vertices.append(right_pts[idx])
+            uvs.append((1.0, v_coords[idx]))
+            station_pair_cache[idx] = (l_idx, r_idx)
+            return (l_idx, r_idx)
+
+        # Build quad faces with upward-pointing (+Z) normals (CCW when viewed from above).
+        for seg_i in seg_indices:
+            l0, r0 = _get_station_pair(seg_i)
+            l1, r1 = _get_station_pair(seg_i + 1)
+            faces.append((l0, r0, r1, l1))
+
+        mat = _get_or_create_material(
+            mat_name,
+            base_color=(0.11, 0.115, 0.125, 1.0),
+            roughness=0.78,
+            specular=0.22,
+        )
+        created_objs.append(_build_mesh_object(mesh_name, vertices, faces, uvs, mat))
+
+    return created_objs
 
 
 def _terrain_undulation(distance: float, lateral_abs: float, side_sign: float) -> float:
@@ -672,20 +827,22 @@ def _build_road_spatial_index(
     return buckets, cell_size
 
 
-def _nearest_road_distance_and_z(
+def _nearest_road_info(
     x: float,
     y: float,
     points: list[dict[str, float]],
     buckets: dict[tuple[int, int], list[int]],
     cell_size: float,
+    default_road_width: float = 7.0,
     max_search_m: float = 200.0,
-) -> tuple[float, float]:
-    """Return (horizontal_dist_m, interpolated_road_z) to nearest centerline segment."""
+) -> tuple[float, float, float]:
+    """Return (horizontal_dist_m, interpolated_road_z, interpolated_width_m) to nearest segment."""
     cx0 = int(math.floor(x / cell_size))
     cy0 = int(math.floor(y / cell_size))
     max_ring = int(math.ceil(max_search_m / cell_size))
     best_d2 = float("inf")
     best_z = points[0]["z"]
+    best_w = _station_width(points[0], default_road_width)
     seen_segs: set[int] = set()
 
     for ring in range(max_ring + 1):
@@ -721,6 +878,9 @@ def _nearest_road_distance_and_z(
                     if d2 < best_d2:
                         best_d2 = d2
                         best_z = p0["z"] + t * (p1["z"] - p0["z"])
+                        w0 = _station_width(p0, default_road_width)
+                        w1 = _station_width(p1, default_road_width)
+                        best_w = w0 + t * (w1 - w0)
         if found_in_ring and math.sqrt(best_d2) <= max(0.0, (ring - 0.5) * cell_size):
             break
 
@@ -731,7 +891,23 @@ def _nearest_road_distance_and_z(
             if d2 < best_d2:
                 best_d2 = d2
                 best_z = p["z"]
-    return math.sqrt(best_d2), best_z
+                best_w = _station_width(p, default_road_width)
+    return math.sqrt(best_d2), best_z, best_w
+
+
+def _nearest_road_distance_and_z(
+    x: float,
+    y: float,
+    points: list[dict[str, float]],
+    buckets: dict[tuple[int, int], list[int]],
+    cell_size: float,
+    max_search_m: float = 200.0,
+) -> tuple[float, float]:
+    """Return (horizontal_dist_m, interpolated_road_z) to nearest centerline segment."""
+    dist, z_val, _ = _nearest_road_info(
+        x, y, points, buckets, cell_size, default_road_width=7.0, max_search_m=max_search_m
+    )
+    return dist, z_val
 
 
 def _sample_terrain_grid_bilinear(
@@ -791,10 +967,9 @@ def _build_near_terrain_ribbon(
     width_m = float(terrain_grid["width_m"])
     height_m = float(terrain_grid["height_m"])
 
-    half_w = road_width * 0.5
     shoulder_w = max(shoulder_width, 0.5)
-    base_lat = half_w + shoulder_w
-    safety_road_r = base_lat + 1.5
+    max_half_w = max(_station_width(p, road_width) * 0.5 for p in points)
+    max_safety_r = max_half_w + shoulder_w + 1.5
     rb_list = roundabouts or []
 
     if buckets is None:
@@ -802,7 +977,7 @@ def _build_near_terrain_ribbon(
 
     _, outer_rights, _ = compute_frames(points, smooth_window=5)
     ring_count = len(NEAR_TERRAIN_OFFSETS)
-    max_search_m = max(48.0, safety_road_r + 16.0)
+    max_search_m = max(48.0, max_safety_r + 16.0)
 
     vertices: list[tuple[float, float, float]] = []
     uvs: list[tuple[float, float]] = []
@@ -813,6 +988,7 @@ def _build_near_terrain_ribbon(
         for i, p in enumerate(points):
             center = Vector((p["x"], p["y"], p["z"]))
             z_road = p["z"]
+            base_lat = _station_width(p, road_width) * 0.5 + shoulder_w
             r_inner = rights[i]
             r_outer = outer_rights[i]
 
@@ -838,15 +1014,22 @@ def _build_near_terrain_ribbon(
                     else:
                         vz = z_lidar
 
-                # Safety clamp against folding back near any road segment.
-                d_near, z_near = _nearest_road_distance_and_z(
-                    pos.x, pos.y, points, buckets, cell_size, max_search_m=max_search_m
+                # Safety clamp against folding back near any road segment (using exact per-segment width).
+                d_near, z_near, w_near = _nearest_road_info(
+                    pos.x,
+                    pos.y,
+                    points,
+                    buckets,
+                    cell_size,
+                    default_road_width=road_width,
+                    max_search_m=max_search_m,
                 )
+                safety_road_r_near = w_near * 0.5 + shoulder_w + 1.5
                 if off <= 0.0:
                     # Keep ring 0 flush with shoulder outer edge, never above road centerline.
-                    if d_near <= safety_road_r:
+                    if d_near <= safety_road_r_near:
                         vz = min(vz, z_near - 0.14)
-                elif d_near <= safety_road_r:
+                elif d_near <= safety_road_r_near:
                     vz = min(vz, z_near - 0.35)
 
                 # Safety clamp against any roundabout footprint.
@@ -896,6 +1079,8 @@ def _build_terrain_far_grid_mesh(
     boundary_dip_m: float = FAR_BOUNDARY_DIP_M,
     buckets: dict[tuple[int, int], list[int]] | None = None,
     cell_size: float = 32.0,
+    road_width: float = 7.0,
+    shoulder_width: float = 2.5,
 ) -> bpy.types.Object | None:
     """Build Zone 2 far background LiDAR mesh (1GRASS_terrain_far) cutting out the road corridor."""
     elevs = terrain_grid["elevations"]
@@ -908,6 +1093,10 @@ def _build_terrain_far_grid_mesh(
     dx = width_m / float(cols - 1)
     dy = height_m / float(rows - 1)
 
+    shoulder_w = max(shoulder_width, 0.5)
+    max_half_w = max(_station_width(p, road_width) * 0.5 for p in points)
+    max_cutout_m = max(road_cutout_m, max_half_w + shoulder_w + 30.0)
+
     rb_list = roundabouts or []
     if buckets is None:
         buckets, cell_size = _build_road_spatial_index(points, cell_size=cell_size)
@@ -918,17 +1107,29 @@ def _build_terrain_far_grid_mesh(
     keep_vert = [[False] * cols for _ in range(rows)]
     cutout_vert = [[False] * cols for _ in range(rows)]
 
-    def _in_cutout_zone(px: float, py: float, d_road: float | None = None) -> bool:
+    def _in_cutout_zone(
+        px: float,
+        py: float,
+        d_road: float | None = None,
+        w_near: float | None = None,
+    ) -> bool:
         for rb in rb_list:
             rdx = px - rb["center_x"]
             rdy = py - rb["center_y"]
             if rdx * rdx + rdy * rdy <= (rb["outer_radius"] + roundabout_cutout_pad_m) ** 2:
                 return True
-        if d_road is None:
-            d_road, _ = _nearest_road_distance_and_z(
-                px, py, points, buckets, cell_size, max_search_m=road_cutout_m + 32.0
+        if d_road is None or w_near is None:
+            d_road, _, w_near = _nearest_road_info(
+                px,
+                py,
+                points,
+                buckets,
+                cell_size,
+                default_road_width=road_width,
+                max_search_m=max_cutout_m + 32.0,
             )
-        return d_road <= road_cutout_m
+        local_cutout_m = max(road_cutout_m, w_near * 0.5 + shoulder_w + 30.0)
+        return d_road <= local_cutout_m
 
     for r in range(rows):
         vy = origin_y + r * dy
@@ -958,12 +1159,18 @@ def _build_terrain_far_grid_mesh(
                 if not has_nearby_bucket:
                     continue
 
-            d_road, _ = _nearest_road_distance_and_z(
-                vx, vy, points, buckets, cell_size, max_search_m=corridor_radius_m + 40.0
+            d_road, _, w_near = _nearest_road_info(
+                vx,
+                vy,
+                points,
+                buckets,
+                cell_size,
+                default_road_width=road_width,
+                max_search_m=corridor_radius_m + 40.0,
             )
             if near_rb or d_road * d_road <= corridor_r2:
                 keep_vert[r][c] = True
-                if _in_cutout_zone(vx, vy, d_road=d_road):
+                if _in_cutout_zone(vx, vy, d_road=d_road, w_near=w_near):
                     cutout_vert[r][c] = True
 
     kept_quads: list[tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]] = []
@@ -1065,10 +1272,11 @@ def build_terrain_mesh(
             roundabouts=roundabouts,
             buckets=buckets,
             cell_size=cell_size,
+            road_width=road_width,
+            shoulder_width=shoulder_width,
         )
         return near_obj, far_obj, "grid"
 
-    half_w = road_width * 0.5
     shoulder_w = max(shoulder_width, 0.5)
     margin_w = max(terrain_margin, 5.0)
     mid_drop = -min(margin_w * 0.045, 2.0)
@@ -1097,13 +1305,14 @@ def build_terrain_mesh(
         base_v = len(vertices)
         # side_sign = -1.0 (left), +1.0 (right)
         for i, p in enumerate(points):
+            half_w_i = _station_width(p, road_width) * 0.5
             center = Vector((p["x"], p["y"], p["z"]))
             dist = p["distance"]
             r_inner = rights[i]
             r_outer = outer_rights[i]
 
             for offset_from_edge, dz, blend in side_profile:
-                lat_mag = half_w + offset_from_edge
+                lat_mag = half_w_i + offset_from_edge
                 blended = r_inner.lerp(r_outer, blend)
                 if blended.length > 1e-6:
                     blended.normalize()
@@ -1138,18 +1347,19 @@ def build_terrain_mesh(
     add_side_strip(1.0)
 
     # Subtle end-cap skirts at start and finish so the road ends don't float over void.
-    full_offsets = [
-        -(half_w + shoulder_w + margin_w),
-        -(half_w + shoulder_w),
-        -half_w,
-        half_w,
-        half_w + shoulder_w,
-        half_w + shoulder_w + margin_w,
-    ]
     full_dz = [outer_drop, -0.14, -0.08, -0.08, -0.14, outer_drop]
 
     def add_end_cap(point_idx: int, outward_sign: float) -> None:
         p = points[point_idx]
+        half_w_end = _station_width(p, road_width) * 0.5
+        full_offsets = [
+            -(half_w_end + shoulder_w + margin_w),
+            -(half_w_end + shoulder_w),
+            -half_w_end,
+            half_w_end,
+            half_w_end + shoulder_w,
+            half_w_end + shoulder_w + margin_w,
+        ]
         center = Vector((p["x"], p["y"], p["z"]))
         tan = tangents_xy[point_idx] * outward_sign
         right = rights[point_idx]
@@ -1509,17 +1719,20 @@ def build_guardrail_mesh(raw_guardrails: Any) -> str | None:
 
 
 def build_building_meshes(raw_buildings: Any, fallback_z: float = 0.0) -> list[str]:
-    """Build 1WALL_buildings (collidable extruded walls) and ROOF_buildings (visual cap)."""
+    """Build 3-style collidable building walls and visual roof caps with -2.5 m foundation skirt."""
     if not isinstance(raw_buildings, list) or not raw_buildings:
         return []
 
-    w_verts: list[tuple[float, float, float]] = []
-    w_uvs: list[tuple[float, float]] = []
-    w_faces: list[tuple[int, int, int, int]] = []
-
-    r_verts: list[tuple[float, float, float]] = []
-    r_uvs: list[tuple[float, float]] = []
-    r_faces: list[tuple[int, int, int]] = []
+    buckets: dict[str, dict[str, list[Any]]] = {}
+    for style_key in BUILDING_STYLE_SPECS:
+        buckets[style_key] = {
+            "w_verts": [],
+            "w_uvs": [],
+            "w_faces": [],
+            "r_verts": [],
+            "r_uvs": [],
+            "r_faces": [],
+        }
 
     for b in raw_buildings:
         if not isinstance(b, dict):
@@ -1545,6 +1758,17 @@ def build_building_meshes(raw_buildings: Any, fallback_z: float = 0.0) -> list[s
             continue
         if area < 0.0:
             poly_2d.reverse()
+
+        style = str(b.get("style") or "canarian_white").strip().lower()
+        if style not in buckets:
+            style = "canarian_white"
+        acc = buckets[style]
+        w_verts = acc["w_verts"]
+        w_uvs = acc["w_uvs"]
+        w_faces = acc["w_faces"]
+        r_verts = acc["r_verts"]
+        r_uvs = acc["r_uvs"]
+        r_faces = acc["r_faces"]
 
         base_z = float(b.get("base_z", b.get("z", fallback_z)))
         height_m = max(float(b.get("height_m", b.get("height", 6.5))), 2.5)
@@ -1576,7 +1800,7 @@ def build_building_meshes(raw_buildings: Any, fallback_z: float = 0.0) -> list[s
             w_faces.append((base_i, base_i + 1, base_i + 2, base_i + 3))
             edge_acc += elen
 
-        # Flat terracotta roof cap with upward (+Z) normal.
+        # Flat roof cap with upward (+Z) normal.
         tris = _triangulate_ccw_polygon(poly_2d)
         if tris:
             r_base = len(r_verts)
@@ -1587,25 +1811,27 @@ def build_building_meshes(raw_buildings: Any, fallback_z: float = 0.0) -> list[s
                 r_faces.append((r_base + i0, r_base + i1, r_base + i2))
 
     created: list[str] = []
-    if w_faces:
-        wall_mat = _get_or_create_material(
-            BUILDING_WALL_MATERIAL_NAME,
-            base_color=(0.82, 0.76, 0.65, 1.0),
-            roughness=0.88,
-            specular=0.12,
-        )
-        _build_mesh_object(BUILDING_WALL_MESH_NAME, w_verts, w_faces, w_uvs, wall_mat, smooth=False)
-        created.append(BUILDING_WALL_MESH_NAME)
+    for style_key, (w_mesh, w_mat_name, w_col, r_mesh, r_mat_name, r_col) in BUILDING_STYLE_SPECS.items():
+        acc = buckets[style_key]
+        if acc["w_faces"]:
+            wall_mat = _get_or_create_material(
+                w_mat_name,
+                base_color=w_col,
+                roughness=0.88 if style_key != "industrial_slate" else 0.70,
+                specular=0.12 if style_key != "industrial_slate" else 0.30,
+            )
+            _build_mesh_object(w_mesh, acc["w_verts"], acc["w_faces"], acc["w_uvs"], wall_mat, smooth=False)
+            created.append(w_mesh)
 
-    if r_faces:
-        roof_mat = _get_or_create_material(
-            BUILDING_ROOF_MATERIAL_NAME,
-            base_color=(0.64, 0.34, 0.22, 1.0),
-            roughness=0.86,
-            specular=0.14,
-        )
-        _build_mesh_object(BUILDING_ROOF_MESH_NAME, r_verts, r_faces, r_uvs, roof_mat, smooth=False)
-        created.append(BUILDING_ROOF_MESH_NAME)
+        if acc["r_faces"]:
+            roof_mat = _get_or_create_material(
+                r_mat_name,
+                base_color=r_col,
+                roughness=0.86 if style_key != "industrial_slate" else 0.62,
+                specular=0.14 if style_key != "industrial_slate" else 0.35,
+            )
+            _build_mesh_object(r_mesh, acc["r_verts"], acc["r_faces"], acc["r_uvs"], roof_mat, smooth=False)
+            created.append(r_mesh)
 
     return created
 
@@ -1912,8 +2138,6 @@ def build_gantry_meshes(
     base_d = points[0]["distance"]
     time0_d = base_d + min(18.0, total_len * 0.18)
     time1_d = base_d + max(total_len - 10.0, total_len * 0.85)
-    span_w = road_width + 2.5
-    half_span = span_w * 0.5
     clearance_h = 5.4
     banner_h = 1.1
     banner_t = 0.45
@@ -1936,6 +2160,8 @@ def build_gantry_meshes(
         (GANTRY_FINISH_MESH_NAME, time1_d),
     ):
         pos, right, tan3 = sample_track_frame(points, rights, tangents_3d, station_d)
+        local_span_w = _sample_station_width(points, station_d, road_width) + 2.5
+        local_half_span = local_span_w * 0.5
         fwd_xy = Vector((tan3.x, tan3.y, 0.0))
         if fwd_xy.length < 1e-5:
             fwd_xy = Vector((1.0, 0.0, 0.0))
@@ -1948,7 +2174,7 @@ def build_gantry_meshes(
         pillar_half_h = (pillar_top + 0.5) * 0.5
         pillar_center_z = (pillar_top - 0.5) * 0.5
         for side_sign in (-1.0, 1.0):
-            p_pos = pos + right_xy * (side_sign * half_span) + up * pillar_center_z
+            p_pos = pos + right_xy * (side_sign * local_half_span) + up * pillar_center_z
             _append_box(
                 post_verts, post_uvs, post_faces,
                 p_pos, fwd_xy, right_xy, up,
@@ -1965,7 +2191,7 @@ def build_gantry_meshes(
             right=right_xy,
             forward=fwd_xy,
             up=up,
-            width=span_w,
+            width=local_span_w,
             height=banner_h,
             thickness=banner_t,
             flip_u_front=False,
@@ -2050,7 +2276,6 @@ def create_ac_empties(
     shoulder_width: float,
 ) -> list[str]:
     """Create mandatory AC_START, AC_PIT, AC_HOTLAP_START, and AC_TIME gate empties."""
-    half_w = road_width * 0.5
     total_len = max(points[-1]["distance"] - points[0]["distance"], 0.0)
     base_d = points[0]["distance"]
 
@@ -2068,7 +2293,10 @@ def create_ac_empties(
         time1_d = base_d + total_len * 0.88
 
     # Offset AC_PIT_0 onto the right edge/shoulder so it does not overlap AC_START_0.
-    pit_lateral = half_w + min(max(shoulder_width * 0.4, 0.5), 1.5)
+    half_w_pit = _sample_station_width(points, pit_d, road_width) * 0.5
+    half_w_t0 = _sample_station_width(points, time0_d, road_width) * 0.5
+    half_w_t1 = _sample_station_width(points, time1_d, road_width) * 0.5
+    pit_lateral = half_w_pit + min(max(shoulder_width * 0.4, 0.5), 1.5)
     up_offset = Vector((0.0, 0.0, EMPTY_HEIGHT_ABOVE_ROAD))
 
     created: list[str] = []
@@ -2086,13 +2314,13 @@ def create_ac_empties(
     created.append("AC_HOTLAP_START_0")
 
     pos_t0, right_t0, tan_t0 = sample_track_frame(points, rights, tangents_3d, time0_d)
-    create_ac_empty("AC_TIME_0_L", pos_t0 - right_t0 * half_w + up_offset, tan_t0)
-    create_ac_empty("AC_TIME_0_R", pos_t0 + right_t0 * half_w + up_offset, tan_t0)
+    create_ac_empty("AC_TIME_0_L", pos_t0 - right_t0 * half_w_t0 + up_offset, tan_t0)
+    create_ac_empty("AC_TIME_0_R", pos_t0 + right_t0 * half_w_t0 + up_offset, tan_t0)
     created.extend(["AC_TIME_0_L", "AC_TIME_0_R"])
 
     pos_t1, right_t1, tan_t1 = sample_track_frame(points, rights, tangents_3d, time1_d)
-    create_ac_empty("AC_TIME_1_L", pos_t1 - right_t1 * half_w + up_offset, tan_t1)
-    create_ac_empty("AC_TIME_1_R", pos_t1 + right_t1 * half_w + up_offset, tan_t1)
+    create_ac_empty("AC_TIME_1_L", pos_t1 - right_t1 * half_w_t1 + up_offset, tan_t1)
+    create_ac_empty("AC_TIME_1_R", pos_t1 + right_t1 * half_w_t1 + up_offset, tan_t1)
     created.extend(["AC_TIME_1_L", "AC_TIME_1_R"])
 
     return created
@@ -2194,7 +2422,7 @@ def main(argv: list[str] | None = None) -> int:
     tangents_xy, rights, tangents_3d = compute_frames(points, smooth_window=2)
 
     clear_scene()
-    road_obj = build_road_mesh(points, rights, road_width)
+    road_objs = build_road_mesh(points, rights, road_width)
     shoulder_obj = build_shoulder_mesh(
         points, rights, road_width, shoulder_width, roundabouts=roundabouts
     )
@@ -2250,7 +2478,7 @@ def main(argv: list[str] | None = None) -> int:
 
     hook_result = export_kn5_hook(output_dir, slug, spec)
 
-    all_meshes = [road_obj.name, shoulder_obj.name, terrain_obj.name]
+    all_meshes = [obj.name for obj in road_objs] + [shoulder_obj.name, terrain_obj.name]
     if terrain_far_obj is not None:
         all_meshes.append(terrain_far_obj.name)
     all_meshes.extend(roundabout_meshes)
