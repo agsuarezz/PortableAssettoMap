@@ -18,8 +18,17 @@ const TILE_LAYERS = {
         '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>',
     },
   },
+  pnoa: {
+    label: "PNOA España",
+    url: "https://www.ign.es/wmts/pnoa-ma?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=OI.OrthoimageCoverage&STYLE=default&TILEMATRIXSET=GoogleMapsCompatible&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/jpeg",
+    options: {
+      maxZoom: 20,
+      attribution:
+        'Ortofoto CC-BY 4.0 <a href="https://www.ign.es" target="_blank" rel="noreferrer">IGN España</a>',
+    },
+  },
   satellite: {
-    label: "Satélite",
+    label: "Esri",
     url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     options: {
       maxZoom: 19,
@@ -135,7 +144,7 @@ export default function TrackMap({
     };
   }, []);
 
-  // Switch between OpenStreetMap and Esri World Imagery
+  // Switch between OpenStreetMap, IGN PNOA-MA, and Esri World Imagery
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -376,7 +385,11 @@ export default function TrackMap({
       <div ref={containerRef} className="map-canvas" />
 
       <div className="map-toolbar" role="toolbar" aria-label="Controles del mapa">
-        <div className="layer-switch" role="group" aria-label="Capa del mapa">
+        <div
+          className="layer-switch layer-switch--triple"
+          role="group"
+          aria-label="Capa del mapa"
+        >
           {Object.entries(TILE_LAYERS).map(([key, layer]) => (
             <button
               key={key}

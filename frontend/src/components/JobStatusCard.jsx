@@ -11,6 +11,35 @@ const STATUS_LABELS = {
   failed: "Error",
 };
 
+const ELEVATION_SOURCE_LABELS = {
+  ign_mdt05: "IGN MDT05 (5m)",
+  eudem25m: "EU-DEM (25m)",
+  open_meteo: "Open-Meteo",
+  open_elevation: "Open-Elevation",
+  offline_demo: "Demo offline",
+  fallback: "Fallback",
+};
+
+const ORTHO_SOURCE_LABELS = {
+  ign_pnoa: "IGN PNOA",
+  esri_world_imagery: "Esri Satélite",
+  procedural: "Procedural",
+};
+
+function getElevationSourceTone(source) {
+  if (source === "ign_mdt05" || source === "eudem25m") return "text-ok";
+  if (source === "open_meteo" || source === "open_elevation") return "text-info";
+  if (source === "offline_demo" || source === "fallback") return "text-warn";
+  return "";
+}
+
+function getOrthoSourceTone(source) {
+  if (source === "ign_pnoa") return "text-ok";
+  if (source === "esri_world_imagery") return "text-info";
+  if (source === "procedural") return "text-warn";
+  return "";
+}
+
 export default function JobStatusCard({ job }) {
   if (!job) return null;
 
@@ -23,6 +52,19 @@ export default function JobStatusCard({ job }) {
   );
   const statusLabel = STATUS_LABELS[job.status] || job.status;
   const downloadHref = getDownloadUrl(job.download_url);
+  const elevationLabel =
+    ELEVATION_SOURCE_LABELS[job.elevation_source] ||
+    (job.elevation_source ? String(job.elevation_source) : "—");
+  const orthoLabel =
+    ORTHO_SOURCE_LABELS[job.ortho_source] ||
+    (job.ortho_source ? String(job.ortho_source) : "—");
+  const buildingCount = Number.isFinite(Number(job.building_count))
+    ? Number(job.building_count)
+    : 0;
+  const treeCount = Number.isFinite(Number(job.tree_count))
+    ? Number(job.tree_count)
+    : 0;
+  const hasScenery = buildingCount > 0 || treeCount > 0;
 
   return (
     <article
@@ -116,7 +158,41 @@ export default function JobStatusCard({ job }) {
                 {job.used_fallback ? "Fallback offline" : "Datos reales"}
               </strong>
             </div>
+            <div className="stat-box">
+              <span className="stat-box__label">Elevación</span>
+              <strong
+                className={`stat-box__value ${getElevationSourceTone(
+                  job.elevation_source
+                )}`}
+              >
+                {elevationLabel}
+              </strong>
+            </div>
+            <div className="stat-box">
+              <span className="stat-box__label">Ortofoto</span>
+              <strong
+                className={`stat-box__value ${getOrthoSourceTone(
+                  job.ortho_source
+                )}`}
+              >
+                {orthoLabel}
+              </strong>
+            </div>
           </div>
+
+          {hasScenery && (
+            <div className="scenery-badge" aria-label="Entorno 3D generado">
+              <span className="scenery-badge__label">Entorno 3D</span>
+              <div className="scenery-badge__counts">
+                <span className="scenery-chip">
+                  Edificios: <strong>{buildingCount.toLocaleString("es-ES")}</strong>
+                </span>
+                <span className="scenery-chip">
+                  Árboles: <strong>{treeCount.toLocaleString("es-ES")}</strong>
+                </span>
+              </div>
+            </div>
+          )}
 
           {downloadHref && (
             <a

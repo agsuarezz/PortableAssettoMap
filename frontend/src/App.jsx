@@ -38,6 +38,8 @@ export default function App() {
   const [elevationSmoothingPct, setElevationSmoothingPct] = useState(50);
   const [offlineDemo, setOfflineDemo] = useState(false);
   const [snapToRoad, setSnapToRoad] = useState(true);
+  const [includeOrtho, setIncludeOrtho] = useState(true);
+  const [includeScenery, setIncludeScenery] = useState(true);
   const [routePreview, setRoutePreview] = useState(null);
   const [isRouting, setIsRouting] = useState(false);
   const [routingHint, setRoutingHint] = useState("");
@@ -302,6 +304,8 @@ export default function App() {
         roundabouts: routePreview?.roundabouts?.length
           ? routePreview.roundabouts
           : null,
+        include_ortho: Boolean(includeOrtho),
+        include_scenery: Boolean(includeScenery),
       });
 
       setJob(response);
@@ -327,6 +331,8 @@ export default function App() {
     elevationSmoothingPct,
     offlineDemo,
     snapToRoad,
+    includeOrtho,
+    includeScenery,
     routePreview,
     pollJob,
   ]);
@@ -344,6 +350,10 @@ export default function App() {
         onOfflineDemoChange={setOfflineDemo}
         snapToRoad={snapToRoad}
         onSnapToRoadChange={setSnapToRoad}
+        includeOrtho={includeOrtho}
+        onIncludeOrthoChange={setIncludeOrtho}
+        includeScenery={includeScenery}
+        onIncludeSceneryChange={setIncludeScenery}
         routePreview={routePreview}
         isRouting={isRouting}
         routingHint={routingHint}
@@ -365,6 +375,10 @@ export default function App() {
         distanceMeters={distanceMeters}
         snapToRoad={snapToRoad}
         onSnapToRoadChange={setSnapToRoad}
+        includeOrtho={includeOrtho}
+        onIncludeOrthoChange={setIncludeOrtho}
+        includeScenery={includeScenery}
+        onIncludeSceneryChange={setIncludeScenery}
         routePreview={routePreview}
         isRouting={isRouting}
         routingHint={routingHint}

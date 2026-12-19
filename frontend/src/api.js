@@ -96,6 +96,8 @@ export async function submitGenerateJob({
   snap_to_road = true,
   routed_points = null,
   roundabouts = null,
+  include_scenery = true,
+  include_ortho = true,
 }) {
   const payload = {
     name,
@@ -110,6 +112,8 @@ export async function submitGenerateJob({
         : null,
     roundabouts:
       Array.isArray(roundabouts) && roundabouts.length > 0 ? roundabouts : null,
+    include_scenery: Boolean(include_scenery),
+    include_ortho: Boolean(include_ortho),
   };
 
   const response = await fetch(`${API_BASE_URL}/generate`, {
