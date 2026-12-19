@@ -87,6 +87,38 @@ export async function fetchRoutePreview(
   return response.json();
 }
 
+export async function uploadLidarFile(file, refPoint = null) {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  const url = new URL(`${API_BASE_URL}/lidar/upload`);
+  if (
+    refPoint &&
+    Number.isFinite(Number(refPoint.lat)) &&
+    Number.isFinite(Number(refPoint.lon))
+  ) {
+    url.searchParams.set("ref_lat", String(Number(refPoint.lat).toFixed(6)));
+    url.searchParams.set("ref_lon", String(Number(refPoint.lon).toFixed(6)));
+  }
+
+  const response = await fetch(url.toString(), {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    body: formData,
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      await parseErrorDetail(
+        response,
+        `No se pudo subir la nube LiDAR (HTTP ${response.status}).`
+      )
+    );
+  }
+
+  return response.json();
+}
+
 export async function submitGenerateJob({
   name,
   points,
@@ -98,6 +130,7 @@ export async function submitGenerateJob({
   roundabouts = null,
   include_scenery = true,
   include_ortho = true,
+  lidar_id = null,
 }) {
   const payload = {
     name,
@@ -114,6 +147,7 @@ export async function submitGenerateJob({
       Array.isArray(roundabouts) && roundabouts.length > 0 ? roundabouts : null,
     include_scenery: Boolean(include_scenery),
     include_ortho: Boolean(include_ortho),
+    lidar_id: lidar_id || null,
   };
 
   const response = await fetch(`${API_BASE_URL}/generate`, {
