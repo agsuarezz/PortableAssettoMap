@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+pydantic
+scipy
+numpy
+requests
+pillow
+pytest
+httpx
+python-dotenv
