@@ -50,6 +50,8 @@ def test_frontend_references_api_endpoints_and_request_keys(repo_root: Path) -> 
         "include_scenery",
         "elevation_source",
         "ortho_source",
+        "building_source",
+        "Catastro",
     ):
         assert key in combined, f"Frontend src does not reference contract key {key!r}"
 
