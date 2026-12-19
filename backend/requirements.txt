@@ -8,3 +8,6 @@ pillow
 pytest
 httpx
 python-dotenv
+laspy
+lazrs
+python-multipart

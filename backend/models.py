@@ -86,6 +86,7 @@ class GenerateRequest(BaseModel):
     roundabouts: list[RoundaboutInput] | None = None
     include_scenery: bool = True
     include_ortho: bool = True
+    lidar_id: str | None = None
 
     @field_validator("name", mode="before")
     @classmethod
@@ -131,5 +132,21 @@ class JobStatusResponse(BaseModel):
     building_source: str | None = None
     building_count: int = 0
     tree_count: int = 0
+    lidar_used: bool = False
+    lidar_trees_count: int = 0
+    lidar_buildings_refined: int = 0
+    max_lanes: int = 2
     error: str | None = None
     download_url: str | None = None
+
+
+class LidarUploadResponse(BaseModel):
+    """Metadata returned after uploading and inspecting a LAS/LAZ point cloud."""
+
+    lidar_id: str
+    filename: str
+    point_count: int
+    detected_crs: str
+    has_rgb: bool
+    classes: dict[str, int]
+    bounds_wgs84: dict[str, float]
