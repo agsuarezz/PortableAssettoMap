@@ -8,12 +8,19 @@ Permite marcar y arrastrar waypoints sobre OpenStreetMap, **ortofoto IGN PNOA-MA
 
 ---
 
-## Novedades clave (V3 — España e Islas Canarias en alto detalle)
+## Novedades clave (V4 — Catastro real, terreno en 2 zonas e iluminación AC)
+
+- **Edificios reales de la D.G. del Catastro (INSPIRE WFS):** descarga directa de huellas oficiales en España e Islas Canarias (`building_source: "catastro_es"`, sin API key) con altura derivada de `numberOfFloorsAboveGround`, respaldo automático a Overpass fuera de España y zócalo inferior de **`-2.5 m`** para asentarlos sin flotar en laderas.
+- **Terreno en 2 zonas sin enterrar la carretera:** `1GRASS_terrain` (cinta conforme a cada estación de `5 m` desde el borde del arcén con mezcla coseno hacia el LiDAR) + `1GRASS_terrain_far` (malla LiDAR lejana con recorte total de **`45 m`** alrededor del eje de la calzada y **`30 m`** en rotondas).
+- **Calibración de iluminación y UV DirectX para Assetto Corsa / Pure / Sol:** corrección de eje **`v_dx = 1 - v`** en la exportación KN5, *tone-mapping* con micro-grano en la ortofoto PNOA (evita quemado blanco), materiales `ksPerPixel` calibrados (`GRASS_terrain`: `ksAmbient=0.18`, `ksDiffuse=0.22`) y árboles orgánicos multi-copa (`TREE_trunks` + `TREE_canopies`).
+- **Filtro de puentes y barrancos en el LiDAR:** `_bridge_narrow_dips` corrige cortes estrechos del modelo *bare-earth* IGN MDT05 (puentes/barrancos) preservando puertos, crestas y valles amplios, combinado con un suavizado longitudinal refinado (`55 * sm`).
+
+## Base V3 (España e Islas Canarias en alto detalle)
 
 - **Elevación de alta precisión para España e Islas Canarias:** cascada automática **IGN MDT05 (LiDAR 5 m)** vía WCS (`servicios.idee.es/wcs-inspire/mdt`, sin API key) → **EU-DEM 25 m** → **Open-Meteo** → **Open-Elevation** → fallback determinista. Incluye corrección de muestreo uniforme sobre longitud de arco real y rampas suaves en rotondas (eliminando picos irreales >30%).
 - **Terreno 2D real + Ortofoto satelital IGN PNOA-MA (15–25 cm):** descarga concurrente de teselas WMTS de `ign.es/wmts/pnoa-ma` (con respaldo automático a **Esri World Imagery** y textura procedural offline), embebida directamente dentro del `.kn5` (`terrain_ortho.png`) y mapeada UV sobre la malla de terreno real.
-- **Entorno 3D realista:** arcenes de grava (`1GRAVEL_shoulder`, `KEY=GRAVEL`), biondas/guardarraíles en curvas (`1WALL_guardrail`, `KEY=WALL`), edificios extruidos reales desde OpenStreetMap (`1WALL_buildings` + `ROOF_buildings`, cuando Overpass responde dentro del timeout), árboles (`TREE_trunks` + `TREE_canopies`), paneles chevron de curva (`SIGN_chevrons`), farolas urbanas y en rotondas (`LAMP_posts`), pórticos de salida/meta (`GANTRY_start` / `GANTRY_finish`) y textura de asfalto **512×512**.
-- **Frontend enriquecido:** selector de 3 capas **`Mapa | PNOA España | Esri`**, toggles independientes para **`Terreno 2D + Ortofoto satelital`** (`include_ortho`) y **`Entorno 3D realista`** (`include_scenery`), e indicadores del trabajo con `elevation_source`, `ortho_source`, recuento de **edificios** y **árboles**.
+- **Entorno 3D realista:** arcenes de grava (`1GRAVEL_shoulder`, `KEY=GRAVEL`), biondas/guardarraíles en curvas (`1WALL_guardrail`, `KEY=WALL`), edificios extruidos reales desde **Catastro España** (INSPIRE WFS) o OpenStreetMap (`1WALL_buildings` + `ROOF_buildings` con zócalo `-2.5 m`), árboles orgánicos multi-copa (`TREE_trunks` + `TREE_canopies`), paneles chevron de curva (`SIGN_chevrons`), farolas urbanas y en rotondas (`LAMP_posts`), pórticos de salida/meta (`GANTRY_start` / `GANTRY_finish`) y textura de asfalto **512×512**.
+- **Frontend enriquecido:** selector de 3 capas **`Mapa | PNOA España | Esri`**, toggles independientes para **`Terreno 2D + Ortofoto satelital`** (`include_ortho`) y **`Entorno 3D realista`** (`include_scenery`), e indicadores del trabajo con `elevation_source`, `ortho_source`, `building_source` (`Catastro España` / `OpenStreetMap`), recuento de **edificios** y **árboles**.
 
 ---
 
@@ -37,7 +44,7 @@ PortableAssettoMap/
 │   ├── .env.example          # Plantilla con VITE_API_BASE_URL
 │   ├── package.json          # React 18 + Vite + Leaflet (sin Google Maps)
 │   └── src/                  # Selector 3 capas (Mapa | PNOA España | Esri), toggles V3, routing y panel de estado
-├── tests/                    # Suite automatizada con pytest (64 tests: GIS/IGN, ortofoto/entorno, Blender/KN5, API y contratos)
+├── tests/                    # Suite automatizada con pytest (67 tests: GIS/IGN, Catastro/ortofoto/entorno, Blender/KN5, API y contratos)
 └── AGENTS.md                 # Especificación del proyecto
 ```
 
@@ -109,7 +116,7 @@ Abre la aplicación en **`http://localhost:5173`**.
 backend\.venv\Scripts\python.exe -m pytest -v
 ```
 
-Resultado verificado: **`64 passed, 0 failed`** (incluye exportación real headless a `.kn5` v5 en Blender con ortofoto y entorno 3D, cascada IGN MDT05 LiDAR 5 m y parser GeoTIFF, regresión de 6 rotondas en Gran Canaria sin picos de pendiente, descarga/cosido de teselas PNOA, filtrado OSM, empaquetado Content Manager, contratos y escaneo de rutas hardcodeadas).
+Resultado verificado: **`67 passed, 0 failed`** (incluye exportación real headless a `.kn5` v5 en Blender con terreno en 2 zonas sin intrusiones sobre la calzada, UV DirectX y calibración `GRASS_terrain`, parser GML de Catastro España, filtro `_bridge_narrow_dips`, cascada IGN MDT05 LiDAR 5 m y parser GeoTIFF, regresión de 6 rotondas en Gran Canaria, descarga/cosido de teselas PNOA, empaquetado Content Manager, contratos y escaneo de rutas hardcodeadas).
 
 ### Linux / macOS
 
@@ -156,7 +163,7 @@ npm run build
   - **`Terreno 2D + Ortofoto satelital`** (`include_ortho`, activado por defecto): construye la malla de terreno real con ortofoto PNOA/Esri (o procedural offline) embebida en el `.kn5`.
   - **`Entorno 3D realista`** (`include_scenery`, activado por defecto): añade arcenes de grava, biondas, edificios OSM, árboles, paneles chevron, farolas y pórticos de salida/meta.
 - **Detección y overlays interactivos de rotondas:** el backend consulta **Overpass API** (`junction=roundabout`) con ajuste circular de respaldo sobre pasos de rotonda de OSRM. El mapa muestra anillos ámbar interactivos e insignias `↻` con el radio y nombre de cada rotonda.
-- **Indicadores de trabajo completado:** muestra la fuente real de elevación (`IGN MDT05 (5m)`, `EU-DEM (25m)`, `Open-Meteo`, `Open-Elevation`, `Demo offline`, `Fallback`), la fuente de ortofoto (`IGN PNOA`, `Esri Satélite`, `Procedural`) y la insignia de entorno 3D con el número de **edificios** y **árboles**.
+- **Indicadores de trabajo completado:** muestra la fuente real de elevación (`IGN MDT05 (5m)`, `EU-DEM (25m)`, `Open-Meteo`, `Open-Elevation`, `Demo offline`, `Fallback`), la fuente de ortofoto (`IGN PNOA`, `Esri Satélite`, `Procedural`) y la insignia de entorno 3D con el número de **edificios** (con origen `Catastro España` u `OpenStreetMap`) y **árboles**.
 
 ---
 
@@ -166,10 +173,11 @@ npm run build
    - **España e Islas Canarias (`is_in_spain_or_canaries`):** consulta prioritaria a **IGN MDT05 (LiDAR 5 m)** vía WCS (`servicios.idee.es/wcs-inspire/mdt`, sin API key) con muestreo bilineal GeoTIFF y relleno de *nodata*.
    - **Respaldo regional:** **EU-DEM 25 m**.
    - **Respaldos globales:** **Open-Meteo** → **Open-Elevation** → **fallback determinista**.
-   - **Suavizado y rotondas:** remuestreo uniforme sobre longitud de arco real (sin *overshoot* en curvas cerradas), estaciones DEM uniformes antes del spline longitudinal y nivelado de rotondas con rampas coseno suaves sobre la longitud de arco (eliminando saltos irreales >30%).
-2. **Ortofoto satelital y terreno 2D** (`backend/scenery_pipeline.py`):
-   - Descarga concurrente de teselas Web Mercator WMTS de **IGN PNOA-MA** (`ign.es/wmts/pnoa-ma`, 15–25 cm), con respaldo automático a **Esri World Imagery** y mapa procedural sombreado en modo offline.
-   - El archivo `terrain_ortho.png` generado se embebe directamente en el `.kn5` y se proyecta mediante coordenadas UV planas sobre la malla de terreno real `1GRASS_terrain`.
+   - **Suavizado, puentes y rotondas:** remuestreo uniforme sobre longitud de arco real, filtro `_bridge_narrow_dips` sobre recortes estrechos de puentes/barrancos en el LiDAR *bare-earth*, suavizado longitudinal refinado (`55 * sm`) y nivelado de rotondas con rampas coseno suaves (eliminando saltos irreales >30%).
+2. **Ortofoto satelital, edificios Catastro y terreno en 2 zonas** (`backend/scenery_pipeline.py`):
+   - Descarga concurrente de teselas Web Mercator WMTS de **IGN PNOA-MA** (`ign.es/wmts/pnoa-ma`, 15–25 cm), con *tone-mapping* y micro-grano sutil para evitar quemado blanco, y respaldo automático a **Esri World Imagery** o textura procedural offline.
+   - Edificios reales vía **D.G. del Catastro (INSPIRE WFS)** en España e Islas Canarias (`building_source: "catastro_es"`, alturas por `numberOfFloorsAboveGround`), con respaldo a **Overpass** fuera de España.
+   - El archivo `terrain_ortho.png` generado se embebe directamente en el `.kn5` y se proyecta con UV DirectX (`v_dx = 1 - v`) sobre `1GRASS_terrain` (cinta conforme al arcén por estación de 5 m con mezcla coseno al LiDAR) y `1GRASS_terrain_far` (malla LiDAR lejana con recorte de 45 m al eje y 30 m en rotondas).
 
 ---
 
@@ -187,11 +195,12 @@ El script genera automáticamente:
 - **Mallas físicas (prefijo `1`) y visuales de entorno 3D:**
   - `1ROAD_asphalt` (calzada principal con asfalto 512×512)
   - `1GRAVEL_shoulder` (arcenes laterales de grava, `KEY=GRAVEL`)
-  - `1GRASS_terrain` (malla de terreno 2D con UV plana para ortofoto PNOA/Esri/procedural, rebajada bajo rotondas)
+  - `1GRASS_terrain` (cinta conforme al arcén por estación de `5 m` con mezcla coseno hacia el LiDAR y UV DirectX `v_dx = 1 - v` para ortofoto PNOA/Esri/procedural)
+  - `1GRASS_terrain_far` (malla LiDAR lejana con recorte de `45 m` respecto al eje de la calzada y `30 m` en rotondas)
   - `1ROAD_roundabout_<i>`, `1KERB_island_<i>`, `1GRASS_island_<i>` (rotondas 3D con bordillo biselado e isleta de césped)
   - `1WALL_guardrail` (biondas/guardarraíles en curvas exteriores, `KEY=WALL`)
-  - `1WALL_buildings` y `ROOF_buildings` (edificios extruidos reales desde OpenStreetMap cuando Overpass responde dentro del timeout)
-  - `TREE_trunks` y `TREE_canopies` (vegetación real/forestal o determinista en zonas libres)
+  - `1WALL_buildings` y `ROOF_buildings` (edificios extruidos reales desde Catastro España o OpenStreetMap con zócalo de `-2.5 m` en pendientes)
+  - `TREE_trunks` y `TREE_canopies` (árboles orgánicos multi-copa en zonas libres)
   - `SIGN_chevrons` (paneles chevron de curva)
   - `LAMP_posts` (farolas urbanas y en rotondas)
   - `GANTRY_start`, `GANTRY_finish` y `GANTRY_posts` (pórticos de salida y meta)
@@ -208,7 +217,7 @@ El script genera automáticamente:
 | `GET` | `/health` | Estado del servidor y disponibilidad/ruta de Blender (`blender_available`, `blender_path`). |
 | `POST` | `/route/preview` | Ajusta waypoints a carreteras reales (OSRM), detecta rotondas (Overpass o ajuste circular de respaldo) y devuelve la polilínea, distancia, fuente y rotondas. |
 | `POST` | `/generate` | Encola la generación asíncrona de un tramo (HTTP `202` con `job_id`). Acepta `snap_to_road`, `routed_points`, `roundabouts`, `include_ortho` e `include_scenery`. |
-| `GET` | `/jobs/{job_id}` | Consulta progreso (`0`–`100`), estado (`queued`, `processing_gis`, `generating_3d`, `packaging`, `completed`, `failed`), métricas (`kn5_exported`, `roundabout_count`, `elevation_source`, `ortho_source`, `building_count`, `tree_count`) y `download_url`. |
+| `GET` | `/jobs/{job_id}` | Consulta progreso (`0`–`100`), estado (`queued`, `processing_gis`, `generating_3d`, `packaging`, `completed`, `failed`), métricas (`kn5_exported`, `roundabout_count`, `elevation_source`, `ortho_source`, `building_source`, `building_count`, `tree_count`) y `download_url`. |
 | `GET` | `/jobs/{job_id}/download` | Descarga el paquete `application/zip` listo para Content Manager una vez completado el trabajo. |
 
 Ejemplo de cuerpo para `POST /route/preview`:
@@ -282,7 +291,7 @@ content/tracks/<slug>/
 `blender_scripts/kn5_exporter.py` genera el `.kn5` v5 de forma nativa en Python + Blender (sin dependencias externas ni herramientas de pago):
 - Cabecera `sc6969` versión 5 con árbol de nodos recursivo (`TrackRoot`).
 - Texturas base embebidas (`asphalt.png` a **512×512** con grano, huellas y marcas viales; `asphalt_roundabout.png`, `grass.png`, `kerb.png`), más `terrain_ortho.png` embebida tal cual cuando se activa la ortofoto satelital.
-- Materiales `ksPerPixel` y texturas procedurales sin costuras para grava, biondas, muros/tejados de edificios, troncos/copas de árboles, paneles chevron, farolas y pórticos de salida/meta.
+- Materiales `ksPerPixel` calibrados para Assetto Corsa / Pure / Sol (`GRASS_terrain`: `ksAmbient=0.18`, `ksDiffuse=0.22`), UV DirectX (`v_dx = 1 - v`) y texturas procedurales sin costuras para grava, biondas, muros/tejados de edificios, troncos/copas de árboles, paneles chevron, farolas y pórticos de salida/meta.
 - Superficies físicas en `data/surfaces.ini`: `KEY=ROAD`, `KEY=GRASS`, `KEY=KERB`, `KEY=GRAVEL` y `KEY=WALL`.
 - División automática de mallas por debajo de 65.535 vértices; el `.fbx` se sigue empaquetando como fuente opcional.
 
@@ -293,5 +302,6 @@ content/tracks/<slug>/
 - Datos de mapas, trazados, edificios y rotondas: © colaboradores de **OpenStreetMap** (Overpass API y tiles OSM).
 - Enrutado sobre carretera real: **OSRM** (perfil de conducción público).
 - Elevación LiDAR 5 m y ortofoto aérea en España e Islas Canarias: © **Instituto Geográfico Nacional (IGN) / PNOA-MA / IDEE** (CC-BY 4.0, servicios WCS `servicios.idee.es/wcs-inspire/mdt` y WMTS `ign.es/wmts/pnoa-ma`).
+- Edificios y parcelas en España e Islas Canarias: © **Dirección General del Catastro (INSPIRE WFS)**.
 - Imagen satelital de respaldo: **Esri World Imagery** (uso abierto/atribución según proveedor).
 - Elevación de respaldo: **EU-DEM (25 m)**, **Open-Meteo** y **Open-Elevation** con fallback determinista offline.
