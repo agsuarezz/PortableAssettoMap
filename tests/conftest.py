@@ -164,3 +164,13 @@ def dummy_fbx_path(tmp_path: Path, sample_track_spec: dict) -> Path:
     payload = b"Kaydara FBX Binary  \x00\x1a\x00" + (b"AC_TRACK_DATA_" * 120)
     fbx_path.write_bytes(payload)
     return fbx_path
+
+
+@pytest.fixture
+def dummy_kn5_path(tmp_path: Path, sample_track_spec: dict) -> Path:
+    """Create a deterministic dummy .kn5 binary file for packager tests."""
+    kn5_path = tmp_path / f"{sample_track_spec['slug']}.kn5"
+    # sc6969 magic + version 5 (uint32 LE) + placeholder bytes
+    payload = b"sc6969\x05\x00\x00\x00" + (b"KN5_TRACK_PAYLOAD_" * 64)
+    kn5_path.write_bytes(payload)
+    return kn5_path

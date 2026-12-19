@@ -88,10 +88,14 @@ def test_get_nonexistent_job_returns_404(api_client: TestClient) -> None:
     assert resp.status_code == 404
 
 
-def test_generate_offline_demo_happy_path_and_download(api_client: TestClient) -> None:
+def test_generate_offline_demo_happy_path_and_download(
+    api_client: TestClient, tmp_path: Path
+) -> None:
     health = api_client.get("/health").json()
     if not health.get("blender_available"):
         pytest.skip("Blender is not available; cannot run full 3D generation happy path")
+
+    from blender_scripts.kn5_exporter import validate_kn5_file
 
     payload = {
         "name": "Tramo Demo API",
@@ -121,6 +125,8 @@ def test_generate_offline_demo_happy_path_and_download(api_client: TestClient) -
     assert job_data["status"] == "completed", f"Job did not complete cleanly: {job_data}"
     assert job_data["track_length_m"] is not None and job_data["track_length_m"] > 0.0
     assert job_data["blender_exported"] is True
+    assert job_data["kn5_exported"] is True
+    assert job_data["roundabout_count"] >= 1
     assert job_data["download_url"]
 
     dl_resp = api_client.get(job_data["download_url"])
@@ -132,11 +138,21 @@ def test_generate_offline_demo_happy_path_and_download(api_client: TestClient) -
         assert all("\\" not in n for n in names), f"Backslash in ZIP member names: {names}"
         name_set = set(names)
         prefix = f"content/tracks/{slug}"
+        kn5_entry = f"{prefix}/{slug}.kn5"
         expected = {
             f"{prefix}/{slug}.fbx",
+            kn5_entry,
+            f"{prefix}/models.ini",
             f"{prefix}/ui/ui_track.json",
             f"{prefix}/data/surfaces.ini",
             f"{prefix}/map.png",
         }
         missing = expected - name_set
         assert not missing, f"Downloaded ZIP missing entries: {sorted(missing)}"
+
+        extracted_kn5 = tmp_path / f"{slug}.kn5"
+        extracted_kn5.write_bytes(zf.read(kn5_entry))
+        report = validate_kn5_file(extracted_kn5)
+        assert report["valid"] is True, f"Extracted KN5 failed validation: {report}"
+        assert report["version"] == 5
+        assert report["bytes_consumed"] == report["file_size"]
