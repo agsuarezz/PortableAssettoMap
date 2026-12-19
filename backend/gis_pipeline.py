@@ -24,6 +24,7 @@ try:
     from backend.scenery_pipeline import (
         build_terrain_grid,
         fetch_osm_scenery,
+        fetch_scenery_with_source,
         fetch_terrain_orthoimage,
         make_terrain_grid_sampler,
     )
@@ -31,6 +32,7 @@ except ImportError:
     from scenery_pipeline import (
         build_terrain_grid,
         fetch_osm_scenery,
+        fetch_scenery_with_source,
         fetch_terrain_orthoimage,
         make_terrain_grid_sampler,
     )
@@ -719,13 +721,118 @@ def _interpolate_1d(
     return np.asarray(np.interp(s_new, s_orig, values), dtype=float)
 
 
+def _bridge_narrow_dips(
+    s_vals: np.ndarray,
+    z_vals: np.ndarray,
+    max_span_m: float = 150.0,
+    min_dip_m: float = 2.0,
+) -> np.ndarray:
+    """Repair localized bare-earth LiDAR ravine/bridge cutouts by chord bridging.
+
+    Detects narrow spans (30..``max_span_m`` m) where elevation drops sharply
+    below the straight chord connecting left and right bridge approaches by at
+    least ``min_dip_m`` and recovers with clear slope breaks at both shoulders.
+    Steady climbs, constant descents, hill crests, and wide smooth valleys are
+    left untouched.
+    """
+    s = np.asarray(s_vals, dtype=float)
+    z = np.asarray(z_vals, dtype=float)
+    out = z.copy()
+    n = s.size
+    if n < 5 or max_span_m <= 30.0:
+        return out
+
+    min_span_m = 30.0
+    lifted = np.zeros(n, dtype=float)
+    lifted[:] = z
+
+    for left in range(n - 2):
+        s_l = s[left]
+        z_l = z[left]
+        # Precompute incoming approach grade (up to ~30 m before left shoulder).
+        has_in = left >= 2
+        if has_in:
+            in_idx = int(np.searchsorted(s, s_l - 30.0, side="left"))
+            in_idx = min(in_idx, left - 1)
+            ds_in = s_l - s[in_idx]
+            g_in = (z_l - z[in_idx]) / ds_in if ds_in > 1e-3 else 0.0
+        else:
+            g_in = 0.0
+
+        right_start = int(np.searchsorted(s, s_l + min_span_m, side="left"))
+        right_end = int(np.searchsorted(s, s_l + max_span_m, side="right"))
+        if right_start >= n:
+            break
+        right_end = min(n, right_end)
+
+        for right in range(right_start, right_end):
+            if right <= left + 1:
+                continue
+            span = s[right] - s_l
+            if span < min_span_m or span > max_span_m:
+                continue
+
+            z_r = z[right]
+            s_seg = s[left : right + 1]
+            z_seg = z[left : right + 1]
+            t = (s_seg - s_l) / span
+            chord = z_l + (z_r - z_l) * t
+            res = chord - z_seg
+
+            # Only bridge interior dips that stay strictly below the chord.
+            interior_res = res[1:-1]
+            max_dip_rel = int(np.argmax(interior_res)) + 1
+            dip = float(interior_res[max_dip_rel - 1])
+            if dip < min_dip_m:
+                continue
+            if float(np.min(interior_res)) <= 0.0:
+                continue
+
+            g_chord = (z_r - z_l) / span
+            m_idx = left + max_dip_rel
+            ds_left = s[m_idx] - s_l
+            ds_right = s[right] - s[m_idx]
+            if ds_left < 3.0 or ds_right < 3.0:
+                continue
+
+            # Slopes descending into the dip and climbing out must be clearly steeper than chord.
+            g_drop = (z[m_idx] - z_l) / ds_left
+            g_rise = (z_r - z[m_idx]) / ds_right
+            if g_drop > g_chord - 0.04 or g_rise < g_chord + 0.04:
+                continue
+
+            # Distinguish sharp bridge cutouts from wide smooth valleys via abutment slope break.
+            if has_in and g_in < g_drop + 0.03:
+                continue
+            if right <= n - 3:
+                out_idx = int(np.searchsorted(s, s[right] + 30.0, side="right")) - 1
+                out_idx = max(out_idx, right + 1)
+                out_idx = min(out_idx, n - 1)
+                ds_out = s[out_idx] - s[right]
+                if ds_out > 1e-3:
+                    g_out = (z[out_idx] - z_r) / ds_out
+                    if g_out > g_rise - 0.03:
+                        continue
+
+            # Require meaningful localized depth relative to span.
+            if dip / span < 0.025:
+                continue
+
+            np.maximum(lifted[left : right + 1], chord, out=lifted[left : right + 1])
+
+    # Only update points that were actually lifted; leave everything else exact.
+    if np.any(lifted > z):
+        out = lifted
+    return out
+
+
 def _smooth_elevation_profile(
     s_new: np.ndarray, z_interp: np.ndarray, elevation_smoothing: float
 ) -> np.ndarray:
     """Apply natural cubic smoothing spline controlled by elevation_smoothing in [0, 1].
 
     Uses ``scipy.interpolate.make_smoothing_spline`` with a physically scaled
-    penalty ``lam = (30 * sm)**4 / avg_ds`` (cutoff wavelength scale in meters).
+    penalty ``lam = (55 * sm)**4 / avg_ds`` (cutoff wavelength scale in meters).
     Natural boundary conditions prevent endpoint whip while preserving constant
     climbs exactly.
     """
@@ -739,7 +846,7 @@ def _smooth_elevation_profile(
         return np.asarray(z_interp, dtype=float)
 
     avg_ds = float(np.mean(diffs))
-    smoothing_length_m = 30.0 * sm
+    smoothing_length_m = 55.0 * sm
     lam = (smoothing_length_m**4) / max(avg_ds, 1e-3)
 
     try:
@@ -1754,6 +1861,8 @@ def build_track_spec(
 
     horiz_steps = np.hypot(np.diff(x_new), np.diff(y_new))
     s_horiz = np.concatenate(([0.0], np.cumsum(horiz_steps)))
+    if not offline_demo:
+        z_interp = _bridge_narrow_dips(s_horiz, z_interp)
     z_abs = _smooth_elevation_profile(s_horiz, z_interp, elevation_smoothing)
 
     # Project roundabouts into local ENU meters and smoothly level entry/exit ramps.
@@ -1868,7 +1977,7 @@ def build_track_spec(
             points=point_dicts,
             origin_ll=origin_full,
             margin_m=150.0,
-            max_grid_dim=96,
+            max_grid_dim=140,
             mdt_sampler=mdt_sampler,
             offline_demo=offline_demo,
         )
@@ -1886,8 +1995,9 @@ def build_track_spec(
             terrain_grid["ortho_image_path"] = ortho_filename
 
     scenery: dict[str, Any] | None = None
+    building_source = "none"
     if include_scenery:
-        scenery = fetch_osm_scenery(
+        scenery, building_source = fetch_scenery_with_source(
             points=point_dicts,
             roundabouts=projected_roundabouts,
             origin_ll=origin_full,
@@ -1926,6 +2036,7 @@ def build_track_spec(
         "routing_source": routing_source,
         "elevation_source": elevation_source,
         "ortho_source": ortho_source,
+        "building_source": building_source,
         "roundabouts": projected_roundabouts,
         "points": point_dicts,
     }

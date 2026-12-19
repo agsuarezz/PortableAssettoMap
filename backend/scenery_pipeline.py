@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import math
+import re
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -15,6 +17,7 @@ from scipy.interpolate import RegularGridInterpolator
 
 EARTH_RADIUS_M = 6_371_000.0
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+CATASTRO_WFS_URL = "http://ovc.catastro.meh.es/INSPIRE/wfsBU.aspx"
 PNOA_WMTS_URL_TEMPLATE = (
     "https://www.ign.es/wmts/pnoa-ma"
     "?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0"
@@ -30,12 +33,24 @@ HTTP_USER_AGENT = "PortableAssettoMap/1.0 (local-desktop-track-generator)"
 
 MAX_SCENERY_BBOX_DEG = 0.25
 SCENERY_OVERPASS_TIMEOUT_S = 7.0
-MAX_BUILDINGS = 250
+MAX_BUILDINGS = 350
 MAX_TREES = 350
 DEFAULT_BUILDING_HEIGHT_M = 6.5
 MIN_BUILDING_HEIGHT_M = 3.5
 MAX_BUILDING_HEIGHT_M = 36.0
 BUILDING_MAX_DIST_M = 110.0
+
+CATASTRO_MAX_CELLS = 12
+CATASTRO_CELL_HALF_DEG = 0.00075
+CATASTRO_WORKERS = 4
+CATASTRO_TIMEOUT_S = 9.0
+CATASTRO_MAX_DIST_M = 95.0
+CATASTRO_ROAD_CLEARANCE_PAD_M = 3.5
+CATASTRO_FLOOR_HEIGHT_M = 3.1
+CATASTRO_MAX_BUILDING_HEIGHT_M = 32.0
+CATASTRO_MIN_AREA_M2 = 4.0
+CATASTRO_MAX_FOOTPRINT_VERTS = 24
+CATASTRO_MIN_EDGE_M = 0.4
 
 GUARDRAIL_CURVATURE_THRESH = 0.008
 GUARDRAIL_MIN_RUN_M = 20.0
@@ -46,8 +61,8 @@ URBAN_LAMP_SPACING_M = 40.0
 URBAN_LAMP_BUILDING_RADIUS_M = 45.0
 
 ORTHO_TILE_SIZE = 256
-MAX_ORTHO_TILES = 64
-MAX_ORTHO_DIM_PX = 1536
+MAX_ORTHO_TILES = 80
+MAX_ORTHO_DIM_PX = 2048
 ORTHO_TILE_WORKERS = 8
 ORTHO_TILE_TIMEOUT_S = 6.0
 PROCEDURAL_ORTHO_SIZE = 1024
@@ -270,7 +285,7 @@ def build_terrain_grid(
     points: Sequence[Any],
     origin_ll: dict[str, Any],
     margin_m: float = 150.0,
-    max_grid_dim: int = 96,
+    max_grid_dim: int = 140,
     mdt_sampler: Any = None,
     offline_demo: bool = False,
 ) -> dict[str, Any]:
@@ -294,7 +309,7 @@ def build_terrain_grid(
 
     cap = max(12, int(max_grid_dim))
     longest = max(width_m, height_m)
-    cell_m = max(12.0, longest / float(cap - 1))
+    cell_m = max(8.0, longest / float(cap - 1))
     cols = min(cap, max(12, int(round(width_m / cell_m)) + 1))
     rows = min(cap, max(12, int(round(height_m / cell_m)) + 1))
 
@@ -470,6 +485,41 @@ def _download_single_tile(url: str, timeout: float) -> Image.Image | None:
         return None
 
 
+def _tone_map_orthoimage(image: Image.Image) -> Image.Image:
+    """Grade stitched aerial imagery to prevent highlight clipping in AC Pure/Sol.
+
+    Applies a C1-smooth highlight roll-off above 0.72 toward 0.90, gamma 1.18,
+    a mild 1.12 saturation boost, and deterministic ±0.025 luminance micro-grain.
+    """
+    arr = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+
+    # Smooth tanh shoulder compressing [0.72, 1.0] smoothly toward ~0.90.
+    knee = 0.72
+    ceiling = 0.90
+    span = ceiling - knee
+    excess = np.maximum(0.0, arr - knee)
+    arr = np.where(arr > knee, knee + span * np.tanh(excess / span), arr)
+
+    # Gentle gamma darkening so dry sunlit terrain stays rich and earthy.
+    arr = np.power(np.clip(arr, 0.0, 1.0), 1.18)
+
+    # Mild saturation lift.
+    luma = (
+        0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+    )[..., None]
+    arr = luma + 1.12 * (arr - luma)
+
+    # Deterministic subtle high-frequency luminance micro-grain (±0.025).
+    rng = np.random.default_rng(202504)
+    grain = np.clip(
+        rng.normal(0.0, 0.011, size=(arr.shape[0], arr.shape[1])), -0.025, 0.025
+    ).astype(np.float32)[..., None]
+    arr = np.clip(arr + grain, 0.0, 1.0)
+
+    rgb_u8 = np.rint(arr * 255.0).astype(np.uint8)
+    return Image.fromarray(rgb_u8, mode="RGB")
+
+
 def _try_fetch_tiled_ortho(
     south: float,
     north: float,
@@ -561,6 +611,8 @@ def _try_fetch_tiled_ortho(
         new_w = max(64, int(round(cropped.width * scale)))
         new_h = max(64, int(round(cropped.height * scale)))
         cropped = cropped.resize((new_w, new_h), resample=Image.Resampling.LANCZOS)
+
+    cropped = _tone_map_orthoimage(cropped)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cropped.save(output_path, format="PNG")
@@ -760,7 +812,365 @@ def _fetch_overpass_scenery_raw(
     return elements if isinstance(elements, list) else []
 
 
-def fetch_osm_scenery(
+def _xml_local_name(tag: str) -> str:
+    """Return the local tag or attribute name stripped of any XML namespace."""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    if ":" in tag:
+        return tag.rsplit(":", 1)[1]
+    return tag
+
+
+def _polygon_area_2d(poly: Sequence[tuple[float, float]]) -> float:
+    """Return unsigned 2D area of a closed or open polygon via shoelace formula."""
+    n = len(poly)
+    if n < 3:
+        return 0.0
+    area2 = 0.0
+    j = n - 1
+    for i in range(n):
+        area2 += poly[j][0] * poly[i][1] - poly[i][0] * poly[j][1]
+        j = i
+    return abs(0.5 * area2)
+
+
+def _simplify_footprint(
+    poly: Sequence[tuple[float, float]],
+    min_edge_m: float = CATASTRO_MIN_EDGE_M,
+    max_verts: int = CATASTRO_MAX_FOOTPRINT_VERTS,
+) -> list[tuple[float, float]]:
+    """Drop ultra-short edges and cap vertex count while preserving building corners."""
+    if len(poly) < 3:
+        return list(poly)
+
+    pts: list[tuple[float, float]] = [poly[0]]
+    for vx, vy in poly[1:]:
+        if math.hypot(vx - pts[-1][0], vy - pts[-1][1]) >= min_edge_m:
+            pts.append((vx, vy))
+    while len(pts) >= 3 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < min_edge_m:
+        pts.pop()
+
+    if len(pts) <= max_verts:
+        return pts
+
+    # Iteratively drop the vertex whose removal introduces the smallest triangle area.
+    while len(pts) > max_verts and len(pts) > 3:
+        n = len(pts)
+        min_idx = 0
+        min_cost = float("inf")
+        for i in range(n):
+            ax, ay = pts[(i - 1) % n]
+            bx, by = pts[i]
+            cx, cy = pts[(i + 1) % n]
+            tri_area2 = abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay))
+            if tri_area2 < min_cost:
+                min_cost = tri_area2
+                min_idx = i
+        pts.pop(min_idx)
+    return pts
+
+
+def _extract_outer_poslist(part_elem: ET.Element) -> str | None:
+    """Extract text from the exterior LinearRing posList of a BuildingPart element."""
+    fallback_text: str | None = None
+    in_exterior = False
+
+    def _walk(elem: ET.Element, under_exterior: bool) -> str | None:
+        nonlocal fallback_text
+        lname = _xml_local_name(elem.tag)
+        cur_ext = under_exterior or lname == "exterior"
+        if lname == "posList" and elem.text and elem.text.strip():
+            if cur_ext:
+                return elem.text
+            if fallback_text is None:
+                fallback_text = elem.text
+        for child in elem:
+            found = _walk(child, cur_ext)
+            if found is not None:
+                return found
+        return None
+
+    text = _walk(part_elem, in_exterior)
+    return text if text is not None else fallback_text
+
+
+def parse_catastro_gml_buildings(xml_bytes: bytes) -> list[dict[str, Any]]:
+    """Parse Spanish D.G. del Catastro INSPIRE WFS ``bu:BuildingPart`` GML XML.
+
+    Safely handles ISO-8859-1 and UTF-8 encodings using pure stdlib ElementTree.
+    Returns ``[{"id": gml_id, "latlon": [(lat, lon), ...], "height_m": float}]``.
+    Note: EPSG:4258 ``posList`` coordinate order is ``lat lon lat lon ...``.
+    """
+    if not xml_bytes:
+        return []
+
+    root: ET.Element | None = None
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        try:
+            text = xml_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            text = xml_bytes.decode("iso-8859-1", errors="replace")
+        text = text.lstrip("\ufeff")
+        text = re.sub(r"<\?xml[^>]*\?>", "", text, count=1).strip()
+        try:
+            root = ET.fromstring(text.encode("utf-8"))
+        except ET.ParseError:
+            return []
+
+    buildings: list[dict[str, Any]] = []
+    for idx, elem in enumerate(root.iter()):
+        if _xml_local_name(elem.tag) != "BuildingPart":
+            continue
+
+        gml_id = ""
+        for attr_k, attr_v in elem.attrib.items():
+            if _xml_local_name(attr_k) == "id" and attr_v.strip():
+                gml_id = attr_v.strip()
+                break
+        if not gml_id:
+            for child in elem.iter():
+                if _xml_local_name(child.tag) == "localId" and child.text and child.text.strip():
+                    gml_id = child.text.strip()
+                    break
+        if not gml_id:
+            gml_id = f"cat_{idx}"
+
+        pos_text = _extract_outer_poslist(elem)
+        if not pos_text:
+            continue
+
+        tokens = pos_text.split()
+        pair_count = len(tokens) // 2
+        if pair_count < 3:
+            continue
+
+        latlon: list[tuple[float, float]] = []
+        valid = True
+        for k in range(pair_count):
+            try:
+                lat = float(tokens[2 * k])
+                lon = float(tokens[2 * k + 1])
+            except ValueError:
+                valid = False
+                break
+            if not (math.isfinite(lat) and math.isfinite(lon)):
+                valid = False
+                break
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                valid = False
+                break
+            latlon.append((lat, lon))
+        if not valid:
+            continue
+
+        if (
+            len(latlon) >= 3
+            and abs(latlon[0][0] - latlon[-1][0]) < 1e-7
+            and abs(latlon[0][1] - latlon[-1][1]) < 1e-7
+        ):
+            latlon = latlon[:-1]
+        if len(latlon) < 3:
+            continue
+
+        height_m = DEFAULT_BUILDING_HEIGHT_M
+        for child in elem.iter():
+            if _xml_local_name(child.tag) == "numberOfFloorsAboveGround":
+                raw_floors = (child.text or "").strip().replace(",", ".")
+                if raw_floors:
+                    try:
+                        floors = float(raw_floors)
+                        if math.isfinite(floors) and floors > 0.0:
+                            height_m = max(
+                                MIN_BUILDING_HEIGHT_M,
+                                min(
+                                    CATASTRO_MAX_BUILDING_HEIGHT_M,
+                                    floors * CATASTRO_FLOOR_HEIGHT_M,
+                                ),
+                            )
+                    except ValueError:
+                        pass
+                break
+
+        buildings.append(
+            {
+                "id": gml_id,
+                "latlon": latlon,
+                "height_m": round(float(height_m), 2),
+            }
+        )
+
+    return buildings
+
+
+def _fetch_catastro_cell(
+    south: float, west: float, north: float, east: float, timeout: float
+) -> bytes:
+    """Fetch one INSPIRE WFS BuildingPart tile from Spanish D.G. del Catastro."""
+    params = {
+        "service": "WFS",
+        "version": "2.0.0",
+        "request": "GetFeature",
+        "TYPENAMES": "bu:BuildingPart",
+        "BBOX": f"{south:.6f},{west:.6f},{north:.6f},{east:.6f}",
+        "SRSNAME": "EPSG:4258",
+    }
+    resp = requests.get(
+        CATASTRO_WFS_URL,
+        params=params,
+        headers={"User-Agent": HTTP_USER_AGENT},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.content or b""
+
+
+def fetch_catastro_buildings(
+    points: Sequence[Any],
+    roundabouts: Sequence[dict[str, Any]] | None,
+    origin_ll: dict[str, Any],
+    terrain_sampler: Callable[[float, float], float] | None = None,
+    road_width: float = 7.0,
+    shoulder_width: float = 2.5,
+    max_cells: int = CATASTRO_MAX_CELLS,
+    timeout: float = CATASTRO_TIMEOUT_S,
+) -> list[dict[str, Any]]:
+    """Fetch real building footprints from Spanish D.G. del Catastro INSPIRE WFS.
+
+    Queries up to ``max_cells`` (~160 m x 160 m) corridor bounding boxes spaced
+    evenly along the route, deduplicates by ``id``, filters road/roundabout
+    overlaps, seats ``base_z`` on ``terrain_sampler``, and caps at 350 closest.
+    """
+    x_arr, y_arr, z_arr, dist_arr, _ = _extract_xyz_arrays(points)
+    if x_arr.size < 2:
+        return []
+
+    origin_lat = float(origin_ll["lat"])
+    origin_lon = float(origin_ll["lon"])
+    half_w = float(road_width) * 0.5
+    shoulder_w = float(shoulder_width)
+    road_bldg_clearance = half_w + shoulder_w + CATASTRO_ROAD_CLEARANCE_PAD_M
+
+    rb_list: list[dict[str, float]] = []
+    for rb in roundabouts or []:
+        cx = float(rb.get("center_x", 0.0))
+        cy = float(rb.get("center_y", 0.0))
+        rb_z = float(rb.get("z", 0.0))
+        outer_r = float(rb.get("outer_radius", float(rb.get("radius", 14.0)) + half_w))
+        rb_list.append(
+            {"center_x": cx, "center_y": cy, "z": rb_z, "outer_radius": outer_r}
+        )
+
+    total_len = float(dist_arr[-1])
+    cell_cap = max(1, int(max_cells))
+    approx_cell_spacing = 140.0
+    n_cells = min(cell_cap, max(1, int(math.ceil(total_len / approx_cell_spacing)) + 1))
+    sample_dists = (
+        np.array([0.5 * total_len], dtype=float)
+        if n_cells == 1
+        else np.linspace(0.0, total_len, n_cells)
+    )
+    sample_xs = np.interp(sample_dists, dist_arr, x_arr)
+    sample_ys = np.interp(sample_dists, dist_arr, y_arr)
+
+    bboxes: list[tuple[float, float, float, float]] = []
+    seen_centers: list[tuple[float, float]] = []
+    for sx, sy in zip(sample_xs, sample_ys):
+        clat, clon = _local_to_latlon(float(sx), float(sy), origin_lat, origin_lon)
+        clat_f, clon_f = float(clat), float(clon)
+        if any(
+            abs(clat_f - pl) < 0.0004 and abs(clon_f - pn) < 0.0004
+            for pl, pn in seen_centers
+        ):
+            continue
+        seen_centers.append((clat_f, clon_f))
+        bboxes.append(
+            (
+                max(-90.0, clat_f - CATASTRO_CELL_HALF_DEG),
+                max(-180.0, clon_f - CATASTRO_CELL_HALF_DEG),
+                min(90.0, clat_f + CATASTRO_CELL_HALF_DEG),
+                min(180.0, clon_f + CATASTRO_CELL_HALF_DEG),
+            )
+        )
+    if not bboxes:
+        return []
+
+    raw_by_id: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=CATASTRO_WORKERS) as pool:
+        futures = [
+            pool.submit(_fetch_catastro_cell, s, w, n, e, timeout)
+            for (s, w, n, e) in bboxes
+        ]
+        for fut in as_completed(futures):
+            try:
+                xml_bytes = fut.result()
+            except Exception:
+                continue
+            for item in parse_catastro_gml_buildings(xml_bytes):
+                bid = item["id"]
+                if bid not in raw_by_id:
+                    raw_by_id[bid] = item
+
+    if not raw_by_id:
+        return []
+
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    for bid, item in raw_by_id.items():
+        poly_raw = [
+            _latlon_to_local(lat, lon, origin_lat, origin_lon)
+            for lat, lon in item["latlon"]
+        ]
+        poly = _simplify_footprint(
+            poly_raw,
+            min_edge_m=CATASTRO_MIN_EDGE_M,
+            max_verts=CATASTRO_MAX_FOOTPRINT_VERTS,
+        )
+        if len(poly) < 3 or _polygon_area_2d(poly) < CATASTRO_MIN_AREA_M2:
+            continue
+
+        cx = sum(p[0] for p in poly) / len(poly)
+        cy = sum(p[1] for p in poly) / len(poly)
+        if _inside_any_roundabout(cx, cy, rb_list, 3.0):
+            continue
+        if any(_inside_any_roundabout(p[0], p[1], rb_list, 3.0) for p in poly):
+            continue
+
+        all_x = np.asarray([cx] + [p[0] for p in poly], dtype=float)
+        all_y = np.asarray([cy] + [p[1] for p in poly], dtype=float)
+        dists_to_road, near_zs, _ = _min_dist_to_polyline_vec(
+            all_x, all_y, x_arr, y_arr, z_arr
+        )
+        centroid_dist = float(dists_to_road[0])
+        if centroid_dist > CATASTRO_MAX_DIST_M:
+            continue
+        if float(np.min(dists_to_road)) < road_bldg_clearance:
+            continue
+
+        base_samples = [
+            _sample_z_safe(terrain_sampler, float(ax), float(ay), float(nz))
+            for ax, ay, nz in zip(all_x, all_y, near_zs)
+        ]
+        base_z = min(base_samples)
+        candidates.append(
+            (
+                centroid_dist,
+                {
+                    "id": bid,
+                    "footprint": [
+                        {"x": round(p[0], 3), "y": round(p[1], 3)} for p in poly
+                    ],
+                    "base_z": round(base_z, 3),
+                    "height_m": round(float(item["height_m"]), 2),
+                },
+            )
+        )
+
+    candidates.sort(key=lambda pair: pair[0])
+    return [b_dict for _, b_dict in candidates[:MAX_BUILDINGS]]
+
+
+def fetch_scenery_with_source(
     points: Sequence[Any],
     roundabouts: Sequence[dict[str, Any]] | None,
     origin_ll: dict[str, Any],
@@ -768,21 +1178,25 @@ def fetch_osm_scenery(
     road_width: float = 7.0,
     shoulder_width: float = 2.5,
     offline_demo: bool = False,
-) -> dict[str, Any]:
-    """Fetch real OSM buildings/trees and synthesize guardrails, chevrons, lamps, and trees.
+) -> tuple[dict[str, Any], str]:
+    """Fetch buildings (Catastro ES -> Overpass fallback), trees, and procedural props.
 
-    Returns ``{"buildings", "trees", "guardrails", "chevrons", "street_lamps"}``
-    matching Shared Contract V3.
+    Returns ``(scenery_dict, building_source)`` where ``scenery_dict`` contains
+    the exact 5 keys ``("buildings", "trees", "guardrails", "chevrons", "street_lamps")``
+    and ``building_source`` is ``"catastro_es" | "overpass" | "none"``.
     """
     x_arr, y_arr, z_arr, dist_arr, heading_arr = _extract_xyz_arrays(points)
     if x_arr.size < 2:
-        return {
-            "buildings": [],
-            "trees": [],
-            "guardrails": [],
-            "chevrons": [],
-            "street_lamps": [],
-        }
+        return (
+            {
+                "buildings": [],
+                "trees": [],
+                "guardrails": [],
+                "chevrons": [],
+                "street_lamps": [],
+            },
+            "none",
+        )
 
     origin_lat = float(origin_ll["lat"])
     origin_lon = float(origin_ll["lon"])
@@ -802,6 +1216,7 @@ def fetch_osm_scenery(
         )
 
     buildings: list[dict[str, Any]] = []
+    building_source = "none"
     building_boxes: list[
         tuple[float, float, float, float, list[tuple[float, float]]]
     ] = []
@@ -813,8 +1228,36 @@ def fetch_osm_scenery(
     )
     rng = np.random.default_rng(seed_val or 1337)
 
-    # 1. Optional Overpass scenery query (buildings, individual trees, forest polygons).
+    # 1. Real building footprints + Overpass trees/forests (disabled offline).
     if not offline_demo:
+        mid_lat, mid_lon = _local_to_latlon(
+            float(np.mean(x_arr)), float(np.mean(y_arr)), origin_lat, origin_lon
+        )
+        # 1a. Try official Spanish D.G. del Catastro INSPIRE WFS first inside Spain/Canaries.
+        if _is_in_spain_or_canaries(float(mid_lat), float(mid_lon)) or _is_in_spain_or_canaries(
+            origin_lat, origin_lon
+        ):
+            try:
+                cat_buildings = fetch_catastro_buildings(
+                    points=points,
+                    roundabouts=roundabouts,
+                    origin_ll=origin_ll,
+                    terrain_sampler=terrain_sampler,
+                    road_width=road_width,
+                    shoulder_width=shoulder_width,
+                )
+            except Exception:
+                cat_buildings = []
+            if cat_buildings:
+                buildings = cat_buildings
+                building_source = "catastro_es"
+                for b_dict in buildings:
+                    poly = [(float(p["x"]), float(p["y"])) for p in b_dict["footprint"]]
+                    xs_p = [p[0] for p in poly]
+                    ys_p = [p[1] for p in poly]
+                    building_boxes.append((min(xs_p), max(xs_p), min(ys_p), max(ys_p), poly))
+
+        # 1b. Overpass corridor query for trees/forests (and fallback buildings if needed).
         margin_m = 100.0
         s_lat, w_lon = _local_to_latlon(
             float(np.min(x_arr)) - margin_m,
@@ -879,7 +1322,7 @@ def fetch_osm_scenery(
             if len(poly) < 3:
                 continue
 
-            if "building" in tags:
+            if "building" in tags and not buildings:
                 cx = sum(p[0] for p in poly) / len(poly)
                 cy = sum(p[1] for p in poly) / len(poly)
                 if _inside_any_roundabout(cx, cy, rb_list, 3.0):
@@ -921,12 +1364,15 @@ def fetch_osm_scenery(
             ):
                 forest_polys.append(poly)
 
-        bldg_candidates.sort(key=lambda item: item[0])
-        for _, b_dict, poly in bldg_candidates[:MAX_BUILDINGS]:
-            buildings.append(b_dict)
-            xs_p = [p[0] for p in poly]
-            ys_p = [p[1] for p in poly]
-            building_boxes.append((min(xs_p), max(xs_p), min(ys_p), max(ys_p), poly))
+        if not buildings and bldg_candidates:
+            bldg_candidates.sort(key=lambda item: item[0])
+            for _, b_dict, poly in bldg_candidates[:MAX_BUILDINGS]:
+                buildings.append(b_dict)
+                xs_p = [p[0] for p in poly]
+                ys_p = [p[1] for p in poly]
+                building_boxes.append((min(xs_p), max(xs_p), min(ys_p), max(ys_p), poly))
+            if buildings:
+                building_source = "overpass"
 
         # Accept real OSM tree nodes within corridor & outside clearances.
         if raw_tree_nodes:
@@ -1172,10 +1618,37 @@ def fetch_osm_scenery(
                 }
             )
 
-    return {
+    scenery = {
         "buildings": buildings,
         "trees": trees[:MAX_TREES],
         "guardrails": guardrails,
         "chevrons": chevrons,
         "street_lamps": street_lamps,
     }
+    return scenery, building_source
+
+
+def fetch_osm_scenery(
+    points: Sequence[Any],
+    roundabouts: Sequence[dict[str, Any]] | None,
+    origin_ll: dict[str, Any],
+    terrain_sampler: Callable[[float, float], float] | None = None,
+    road_width: float = 7.0,
+    shoulder_width: float = 2.5,
+    offline_demo: bool = False,
+) -> dict[str, Any]:
+    """Fetch real buildings (Catastro ES -> Overpass), trees, and procedural props.
+
+    Returns ``{"buildings", "trees", "guardrails", "chevrons", "street_lamps"}``
+    matching Shared Contract V3/V4 (backward-compatible 5-key dict).
+    """
+    scenery, _ = fetch_scenery_with_source(
+        points=points,
+        roundabouts=roundabouts,
+        origin_ll=origin_ll,
+        terrain_sampler=terrain_sampler,
+        road_width=road_width,
+        shoulder_width=shoulder_width,
+        offline_demo=offline_demo,
+    )
+    return scenery
