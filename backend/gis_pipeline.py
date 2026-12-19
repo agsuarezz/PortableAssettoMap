@@ -21,9 +21,22 @@ DEFAULT_HTTP_TIMEOUT_S = 6.0
 ELEVATION_BATCH_SIZE = 100
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+OSRM_ROUTE_URL = "https://router.project-osrm.org/route/v1/driving"
 OPEN_METEO_ELEVATION_URL = "https://api.open-meteo.com/v1/elevation"
 OPEN_ELEVATION_URL = "https://api.open-elevation.com/api/v1/lookup"
 HTTP_USER_AGENT = "PortableAssettoMap/1.0 (local-desktop-track-generator)"
+
+OSRM_TIMEOUT_S = 8.0
+OVERPASS_ROUNDABOUT_TIMEOUT_S = 6.0
+MAX_ROUNDABOUT_BBOX_DEG = 0.35
+MIN_ROUNDABOUT_RADIUS_M = 6.0
+MAX_ROUNDABOUT_RADIUS_M = 60.0
+DEFAULT_ROUNDABOUT_RADIUS_M = 14.0
+ROUNDABOUT_RING_POINTS = 36
+ROUNDABOUT_DEDUP_DIST_M = 12.0
+ROUNDABOUT_ROAD_WIDTH_MIN_M = 7.5
+ROUNDABOUT_BLEND_MARGIN_M = 28.0
+OSRM_ROUNDABOUT_MANEUVER_TYPES = ("roundabout", "rotary", "roundabout turn")
 
 # Deterministic winding mountain touge (~2.1 km ascent, Sierra de Guadarrama area).
 DEMO_TOUGE_POINTS: list[tuple[float, float]] = [
@@ -487,6 +500,552 @@ def smooth_and_resample_track(
     return x_new, y_new, z_smooth, dist, heading, grade
 
 
+def _generate_ring_latlon(
+    center_lat: float,
+    center_lon: float,
+    radius_m: float,
+    num_points: int = ROUNDABOUT_RING_POINTS,
+) -> list[dict[str, float]]:
+    """Generate a closed-loop circular ring of WGS84 points around a center."""
+    r = max(1.0, float(radius_m))
+    n = max(8, int(num_points))
+    cos_lat0 = max(1e-6, math.cos(math.radians(center_lat)))
+    ring: list[dict[str, float]] = []
+    for i in range(n):
+        angle = (2.0 * math.pi * i) / n
+        dx = r * math.cos(angle)
+        dy = r * math.sin(angle)
+        lat = center_lat + math.degrees(dy / EARTH_RADIUS_M)
+        lon = center_lon + math.degrees(dx / (EARTH_RADIUS_M * cos_lat0))
+        ring.append({"lat": round(lat, 7), "lon": round(lon, 7)})
+    return ring
+
+
+def _project_point_to_local(
+    lat: float, lon: float, origin_lat: float, origin_lon: float
+) -> tuple[float, float]:
+    """Project a single (lat, lon) coordinate into local ENU meters."""
+    cos_lat0 = math.cos(math.radians(origin_lat))
+    dlat_rad = math.radians(lat - origin_lat)
+    dlon_rad = math.radians(lon - origin_lon)
+    x = EARTH_RADIUS_M * dlon_rad * cos_lat0
+    y = EARTH_RADIUS_M * dlat_rad
+    return float(x), float(y)
+
+
+def _min_distance_to_polyline_m(
+    target: tuple[float, float], polyline: Sequence[tuple[float, float]]
+) -> float:
+    """Compute shortest planar distance (m) from target to a WGS84 polyline."""
+    if not polyline:
+        return float("inf")
+    if len(polyline) == 1:
+        return _haversine_distance_m(target, polyline[0])
+
+    tlat, tlon = target
+    best = float("inf")
+    for i in range(len(polyline) - 1):
+        a = polyline[i]
+        b = polyline[i + 1]
+        ax, ay = _project_point_to_local(a[0], a[1], tlat, tlon)
+        bx, by = _project_point_to_local(b[0], b[1], tlat, tlon)
+        dx = bx - ax
+        dy = by - ay
+        seg_len_sq = dx * dx + dy * dy
+        if seg_len_sq <= 1e-12:
+            d = math.hypot(ax, ay)
+        else:
+            t = max(0.0, min(1.0, -(ax * dx + ay * dy) / seg_len_sq))
+            px = ax + t * dx
+            py = ay + t * dy
+            d = math.hypot(px, py)
+        if d < best:
+            best = d
+    return best
+
+
+def _clamp_roundabout_radius(radius_m: float) -> float:
+    """Clamp roundabout radius in meters to a realistic drivable range."""
+    if not math.isfinite(radius_m):
+        return DEFAULT_ROUNDABOUT_RADIUS_M
+    return max(MIN_ROUNDABOUT_RADIUS_M, min(MAX_ROUNDABOUT_RADIUS_M, float(radius_m)))
+
+
+def _fit_circle_from_latlon(
+    points: Sequence[tuple[float, float]], use_least_squares: bool = False
+) -> tuple[float, float, float] | None:
+    """Estimate (center_lat, center_lon, radius_m) from a ring or arc of points."""
+    if len(points) < 2:
+        return None
+
+    # Drop duplicate closing vertex if present.
+    pts = list(points)
+    if len(pts) >= 3 and _haversine_distance_m(pts[0], pts[-1]) < 1.0:
+        pts = pts[:-1]
+    if len(pts) < 2:
+        return None
+
+    mean_lat = sum(p[0] for p in pts) / len(pts)
+    mean_lon = sum(p[1] for p in pts) / len(pts)
+    cos_lat = max(1e-6, math.cos(math.radians(mean_lat)))
+    local_xy = np.asarray(
+        [_project_point_to_local(lat, lon, mean_lat, mean_lon) for lat, lon in pts],
+        dtype=float,
+    )
+
+    cx = float(np.mean(local_xy[:, 0]))
+    cy = float(np.mean(local_xy[:, 1]))
+    dists = np.hypot(local_xy[:, 0] - cx, local_xy[:, 1] - cy)
+    radius = float(np.mean(dists))
+
+    if use_least_squares and len(local_xy) >= 3:
+        try:
+            # Kåsa algebraic least-squares circle fit: 2*x*cx + 2*y*cy + c = x^2 + y^2
+            xs = local_xy[:, 0]
+            ys = local_xy[:, 1]
+            a_mat = np.column_stack([2.0 * xs, 2.0 * ys, np.ones_like(xs)])
+            b_vec = xs * xs + ys * ys
+            sol, _, rank, _ = np.linalg.lstsq(a_mat, b_vec, rcond=None)
+            if rank == 3:
+                fcx, fcy, fc = float(sol[0]), float(sol[1]), float(sol[2])
+                rad_sq = fcx * fcx + fcy * fcy + fc
+                if rad_sq > 0.0:
+                    fr = math.sqrt(rad_sq)
+                    spread = float(np.max(dists)) if dists.size else 0.0
+                    center_shift = math.hypot(fcx - cx, fcy - cy)
+                    if (
+                        math.isfinite(fr)
+                        and 4.0 <= fr <= 120.0
+                        and center_shift <= max(3.5 * spread, 60.0)
+                    ):
+                        cx, cy, radius = fcx, fcy, fr
+        except Exception:
+            pass
+
+    center_lat = mean_lat + math.degrees(cy / EARTH_RADIUS_M)
+    center_lon = mean_lon + math.degrees(cx / (EARTH_RADIUS_M * cos_lat))
+    return float(center_lat), float(center_lon), _clamp_roundabout_radius(radius)
+
+
+def _normalize_roundabout_input(rb: Any, index: int) -> dict[str, Any]:
+    """Normalize a roundabout dict or model object into a consistent WGS84 dict."""
+    if isinstance(rb, dict):
+        rb_id = str(rb.get("id") or f"rb_{index}")
+        name = str(rb.get("name") or "")
+        lat = float(rb["lat"])
+        lon = float(rb["lon"])
+        radius_m = float(rb.get("radius_m", 16.0))
+        raw_ring = rb.get("ring_latlon") or []
+    elif hasattr(rb, "lat") and hasattr(rb, "lon"):
+        rb_id = str(getattr(rb, "id", "") or f"rb_{index}")
+        name = str(getattr(rb, "name", "") or "")
+        lat = float(rb.lat)
+        lon = float(rb.lon)
+        radius_m = float(getattr(rb, "radius_m", 16.0))
+        raw_ring = getattr(rb, "ring_latlon", None) or []
+    else:
+        raise ValueError(f"Formato de rotonda inválido: {rb!r}")
+
+    radius_m = max(4.0, min(120.0, radius_m))
+    ring_latlon: list[dict[str, float]] = []
+    for pt in raw_ring:
+        plat, plon = _extract_lat_lon(pt)
+        ring_latlon.append({"lat": round(plat, 7), "lon": round(plon, 7)})
+    if not ring_latlon:
+        ring_latlon = _generate_ring_latlon(lat, lon, radius_m, ROUNDABOUT_RING_POINTS)
+
+    return {
+        "id": rb_id,
+        "name": name,
+        "lat": round(lat, 7),
+        "lon": round(lon, 7),
+        "radius_m": round(radius_m, 2),
+        "ring_latlon": ring_latlon,
+    }
+
+
+def _deduplicate_roundabouts(
+    candidates: Sequence[dict[str, Any]], min_dist_m: float = ROUNDABOUT_DEDUP_DIST_M
+) -> list[dict[str, Any]]:
+    """Remove duplicate roundabouts whose centers are closer than ``min_dist_m``."""
+    kept: list[dict[str, Any]] = []
+    for cand in candidates:
+        c_pt = (float(cand["lat"]), float(cand["lon"]))
+        if any(
+            _haversine_distance_m(c_pt, (float(prev["lat"]), float(prev["lon"])))
+            < min_dist_m
+            for prev in kept
+        ):
+            continue
+        kept.append(cand)
+
+    normalized: list[dict[str, Any]] = []
+    for idx, rb in enumerate(kept):
+        item = dict(rb)
+        item["id"] = f"rb_{idx}"
+        if not item.get("name"):
+            item["name"] = f"Rotonda {idx + 1}"
+        if not item.get("ring_latlon"):
+            item["ring_latlon"] = _generate_ring_latlon(
+                float(item["lat"]),
+                float(item["lon"]),
+                float(item["radius_m"]),
+                ROUNDABOUT_RING_POINTS,
+            )
+        normalized.append(item)
+    return normalized
+
+
+# Deterministic demo roundabout placed directly along DEMO_TOUGE_POINTS midpoint.
+_DEMO_RB_CENTER = DEMO_TOUGE_POINTS[9]
+DEMO_ROUNDABOUTS: list[dict[str, Any]] = [
+    {
+        "id": "rb_0",
+        "name": "Rotonda Sierra",
+        "lat": round(_DEMO_RB_CENTER[0], 7),
+        "lon": round(_DEMO_RB_CENTER[1], 7),
+        "radius_m": 16.0,
+        "ring_latlon": _generate_ring_latlon(
+            _DEMO_RB_CENTER[0], _DEMO_RB_CENTER[1], 16.0, ROUNDABOUT_RING_POINTS
+        ),
+    }
+]
+
+
+def _clone_demo_roundabouts() -> list[dict[str, Any]]:
+    """Return a deep copy of DEMO_ROUNDABOUTS so callers cannot mutate constants."""
+    return [
+        {
+            "id": rb["id"],
+            "name": rb["name"],
+            "lat": rb["lat"],
+            "lon": rb["lon"],
+            "radius_m": rb["radius_m"],
+            "ring_latlon": [dict(pt) for pt in rb["ring_latlon"]],
+        }
+        for rb in DEMO_ROUNDABOUTS
+    ]
+
+
+def _build_route_features(roundabouts: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build RouteFeature dictionaries from detected roundabouts."""
+    features: list[dict[str, Any]] = []
+    for idx, rb in enumerate(roundabouts):
+        features.append(
+            {
+                "type": "roundabout",
+                "lat": float(rb["lat"]),
+                "lon": float(rb["lon"]),
+                "label": str(rb.get("name") or f"Rotonda {idx + 1}"),
+            }
+        )
+    return features
+
+
+def _geometry_changed(
+    original: Sequence[tuple[float, float]], candidate: Sequence[tuple[float, float]]
+) -> bool:
+    """Return True when candidate geometry improved or altered the original polyline."""
+    if len(candidate) != len(original):
+        return len(candidate) >= 2
+    for p_orig, p_cand in zip(original, candidate):
+        if _haversine_distance_m(p_orig, p_cand) > 0.5:
+            return True
+    return False
+
+
+def fetch_osrm_route(
+    waypoints: Sequence[Any], timeout: float = OSRM_TIMEOUT_S
+) -> tuple[list[tuple[float, float]], list[dict[str, Any]]] | None:
+    """Fetch a road-following driving route and roundabout steps from OSRM.
+
+    Returns ``(route_latlon, roundabout_steps)`` or ``None`` on any failure.
+    """
+    try:
+        parsed = [_extract_lat_lon(p) for p in waypoints]
+        if len(parsed) < 2:
+            return None
+
+        # OSRM expects lon,lat order separated by semicolons.
+        coords_str = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in parsed)
+        url = f"{OSRM_ROUTE_URL}/{coords_str}"
+        params = {
+            "overview": "full",
+            "geometries": "geojson",
+            "steps": "true",
+        }
+        response = requests.get(
+            url,
+            params=params,
+            headers={"User-Agent": HTTP_USER_AGENT},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        routes = payload.get("routes")
+        if not isinstance(routes, list) or not routes:
+            return None
+
+        primary = routes[0]
+        raw_coords = primary.get("geometry", {}).get("coordinates")
+        if not isinstance(raw_coords, list) or len(raw_coords) < 2:
+            return None
+
+        # GeoJSON coordinates are [lon, lat].
+        route_latlon: list[tuple[float, float]] = [
+            (float(coord[1]), float(coord[0])) for coord in raw_coords
+        ]
+
+        roundabout_steps: list[dict[str, Any]] = []
+        for leg in primary.get("legs") or []:
+            for step in leg.get("steps") or []:
+                maneuver = step.get("maneuver") or {}
+                mtype = str(maneuver.get("type") or "").lower()
+                if mtype in OSRM_ROUNDABOUT_MANEUVER_TYPES:
+                    roundabout_steps.append(step)
+
+        return route_latlon, roundabout_steps
+    except Exception:
+        return None
+
+
+def _extract_roundabouts_from_osrm_steps(
+    osrm_steps: Sequence[dict[str, Any]],
+    route_points: Sequence[tuple[float, float]] | None = None,
+) -> list[dict[str, Any]]:
+    """Fallback roundabout detector using circle fitting on OSRM step metadata."""
+    candidates: list[dict[str, Any]] = []
+    for idx, step in enumerate(osrm_steps):
+        try:
+            arc_latlon: list[tuple[float, float]] = []
+            geom = step.get("geometry")
+            if isinstance(geom, dict):
+                raw_coords = geom.get("coordinates")
+                if isinstance(raw_coords, list):
+                    for coord in raw_coords:
+                        if isinstance(coord, (list, tuple)) and len(coord) >= 2:
+                            arc_latlon.append((float(coord[1]), float(coord[0])))
+
+            fitted = (
+                _fit_circle_from_latlon(arc_latlon, use_least_squares=True)
+                if len(arc_latlon) >= 3
+                else None
+            )
+            if fitted is not None:
+                center_lat, center_lon, radius_m = fitted
+            else:
+                loc = (step.get("maneuver") or {}).get("location")
+                if not isinstance(loc, (list, tuple)) or len(loc) < 2:
+                    continue
+                center_lon, center_lat = float(loc[0]), float(loc[1])
+                radius_m = DEFAULT_ROUNDABOUT_RADIUS_M
+
+            if route_points:
+                dist_m = _min_distance_to_polyline_m(
+                    (center_lat, center_lon), route_points
+                )
+                if dist_m > max(radius_m + 18.0, 32.0):
+                    continue
+
+            name = str(
+                step.get("rotary_name") or step.get("name") or f"Rotonda {idx + 1}"
+            ).strip()
+            candidates.append(
+                {
+                    "id": f"rb_{idx}",
+                    "name": name or f"Rotonda {idx + 1}",
+                    "lat": round(center_lat, 7),
+                    "lon": round(center_lon, 7),
+                    "radius_m": round(radius_m, 2),
+                    "ring_latlon": _generate_ring_latlon(
+                        center_lat, center_lon, radius_m, ROUNDABOUT_RING_POINTS
+                    ),
+                }
+            )
+        except Exception:
+            continue
+
+    return _deduplicate_roundabouts(candidates)
+
+
+def detect_roundabouts_overpass(
+    route_points: Sequence[Any], timeout: float = OVERPASS_ROUNDABOUT_TIMEOUT_S
+) -> list[dict[str, Any]]:
+    """Detect OSM ``junction=roundabout`` ways near ``route_points`` via Overpass API.
+
+    Catches all network/parsing errors and returns ``[]`` without raising.
+    """
+    try:
+        parsed = [_extract_lat_lon(p) for p in route_points]
+        if len(parsed) < 2:
+            return []
+
+        lats = [p[0] for p in parsed]
+        lons = [p[1] for p in parsed]
+        margin = 0.0025
+        south = max(-90.0, min(lats) - margin)
+        north = min(90.0, max(lats) + margin)
+        west = max(-180.0, min(lons) - margin)
+        east = min(180.0, max(lons) + margin)
+
+        if (north - south) > MAX_ROUNDABOUT_BBOX_DEG or (
+            east - west
+        ) > MAX_ROUNDABOUT_BBOX_DEG:
+            return []
+
+        query = (
+            "[out:json][timeout:5];"
+            f'way["junction"="roundabout"]({south:.6f},{west:.6f},{north:.6f},{east:.6f});'
+            "out geom;"
+        )
+        response = requests.post(
+            OVERPASS_URL,
+            data={"data": query},
+            headers={"User-Agent": HTTP_USER_AGENT},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        elements = payload.get("elements") or []
+        if not isinstance(elements, list) or not elements:
+            return []
+
+        candidates: list[dict[str, Any]] = []
+        for idx, elem in enumerate(elements):
+            geom = elem.get("geometry")
+            if not isinstance(geom, list) or len(geom) < 3:
+                continue
+            way_pts = [(float(n["lat"]), float(n["lon"])) for n in geom]
+            fitted = _fit_circle_from_latlon(way_pts, use_least_squares=False)
+            if fitted is None:
+                continue
+            center_lat, center_lon, radius_m = fitted
+            dist_m = _min_distance_to_polyline_m((center_lat, center_lon), parsed)
+            if dist_m > max(radius_m + 18.0, 32.0):
+                continue
+
+            tags = elem.get("tags") or {}
+            name = str(tags.get("name") or tags.get("ref") or "").strip()
+            candidates.append(
+                {
+                    "id": f"rb_{idx}",
+                    "name": name,
+                    "lat": round(center_lat, 7),
+                    "lon": round(center_lon, 7),
+                    "radius_m": round(radius_m, 2),
+                    "ring_latlon": _generate_ring_latlon(
+                        center_lat, center_lon, radius_m, ROUNDABOUT_RING_POINTS
+                    ),
+                }
+            )
+
+        return _deduplicate_roundabouts(candidates)
+    except Exception:
+        return []
+
+
+def preview_route(
+    waypoints: Sequence[Any],
+    snap_to_road: bool = True,
+    offline_demo: bool = False,
+) -> dict[str, Any]:
+    """Preview a road-snapped polyline and detected roundabouts along the route."""
+    if offline_demo:
+        geom = list(DEMO_TOUGE_POINTS)
+        roundabouts = _clone_demo_roundabouts()
+        distance_m = float(_cumulative_distances_latlon(geom)[-1])
+        return {
+            "geometry": [{"lat": round(lat, 7), "lon": round(lon, 7)} for lat, lon in geom],
+            "distance_m": round(_finite_or_zero(distance_m), 2),
+            "snapped": True,
+            "routing_source": "offline_demo",
+            "roundabouts": roundabouts,
+            "features": _build_route_features(roundabouts),
+            "suggested_road_width": 7.0,
+        }
+
+    parsed = [_extract_lat_lon(p) for p in waypoints]
+    if len(parsed) < 2:
+        raise ValueError(
+            "Se requieren al menos 2 waypoints cuando offline_demo es False."
+        )
+
+    if not snap_to_road:
+        distance_m = float(_cumulative_distances_latlon(parsed)[-1])
+        return {
+            "geometry": [
+                {"lat": round(lat, 7), "lon": round(lon, 7)} for lat, lon in parsed
+            ],
+            "distance_m": round(_finite_or_zero(distance_m), 2),
+            "snapped": False,
+            "routing_source": "direct",
+            "roundabouts": [],
+            "features": [],
+            "suggested_road_width": 7.0,
+        }
+
+    osrm_steps: list[dict[str, Any]] = []
+    osrm_result = fetch_osrm_route(parsed)
+    if osrm_result is not None and len(osrm_result[0]) >= 2:
+        route_latlon, osrm_steps = osrm_result
+        routing_source = "osrm"
+        snapped = True
+    else:
+        osm_geom = fetch_osm_road_geometry(parsed)
+        if _geometry_changed(parsed, osm_geom):
+            route_latlon = osm_geom
+            routing_source = "overpass"
+            snapped = True
+        else:
+            route_latlon = parsed
+            routing_source = "direct"
+            snapped = False
+
+    roundabouts = detect_roundabouts_overpass(route_latlon)
+    if not roundabouts and osrm_steps:
+        roundabouts = _extract_roundabouts_from_osrm_steps(osrm_steps, route_latlon)
+
+    distance_m = float(_cumulative_distances_latlon(route_latlon)[-1])
+    return {
+        "geometry": [
+            {"lat": round(lat, 7), "lon": round(lon, 7)} for lat, lon in route_latlon
+        ],
+        "distance_m": round(_finite_or_zero(distance_m), 2),
+        "snapped": snapped,
+        "routing_source": routing_source,
+        "roundabouts": roundabouts,
+        "features": _build_route_features(roundabouts),
+        "suggested_road_width": 7.0,
+    }
+
+
+def _level_centerline_for_roundabout(
+    x_new: np.ndarray,
+    y_new: np.ndarray,
+    z_abs: np.ndarray,
+    center_x: float,
+    center_y: float,
+    z_rb: float,
+    outer_radius: float,
+    blend_margin: float = ROUNDABOUT_BLEND_MARGIN_M,
+) -> np.ndarray:
+    """Smoothly level centerline elevations toward a roundabout elevation."""
+    z_out = np.array(z_abs, dtype=float, copy=True)
+    flat_r = max(1.0, float(outer_radius))
+    fade_r = flat_r + max(8.0, float(blend_margin))
+
+    dists = np.hypot(x_new - center_x, y_new - center_y)
+    inside = dists <= flat_r
+    z_out[inside] = z_rb
+
+    ring_mask = (dists > flat_r) & (dists < fade_r)
+    if np.any(ring_mask):
+        t = (dists[ring_mask] - flat_r) / (fade_r - flat_r)
+        weights = 0.5 * (1.0 + np.cos(np.pi * t))
+        z_out[ring_mask] = (1.0 - weights) * z_out[ring_mask] + weights * z_rb
+    return z_out
+
+
 def build_track_spec(
     name: str,
     points: Sequence[Any] | None = None,
@@ -496,6 +1055,9 @@ def build_track_spec(
     shoulder_width: float = 2.5,
     terrain_margin: float = 40.0,
     spacing_m: float = DEFAULT_SPACING_M,
+    snap_to_road: bool = True,
+    routed_points: Sequence[Any] | None = None,
+    roundabouts: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Run the full GIS pipeline and produce a Contract B ``track_spec`` dictionary."""
     clean_name = str(name or "").strip() or "Custom Track"
@@ -503,20 +1065,57 @@ def build_track_spec(
 
     if offline_demo:
         latlon_points = list(DEMO_TOUGE_POINTS)
+        raw_roundabouts = _clone_demo_roundabouts()
+        routing_source = "offline_demo"
+    elif routed_points is not None and len(routed_points) >= 2:
+        latlon_points = [_extract_lat_lon(p) for p in routed_points]
+        routing_source = "osrm" if snap_to_road else "direct"
+        if roundabouts is not None:
+            raw_roundabouts = [
+                _normalize_roundabout_input(rb, idx)
+                for idx, rb in enumerate(roundabouts)
+            ]
+        elif snap_to_road:
+            raw_roundabouts = detect_roundabouts_overpass(latlon_points)
+        else:
+            raw_roundabouts = []
+    elif snap_to_road:
+        if not points or len(points) < 2:
+            raise ValueError(
+                "Se requieren al menos 2 puntos cuando offline_demo es False."
+            )
+        preview = preview_route(points, snap_to_road=True, offline_demo=False)
+        latlon_points = [_extract_lat_lon(p) for p in preview["geometry"]]
+        routing_source = str(preview["routing_source"])
+        if roundabouts is not None:
+            raw_roundabouts = [
+                _normalize_roundabout_input(rb, idx)
+                for idx, rb in enumerate(roundabouts)
+            ]
+        else:
+            raw_roundabouts = preview["roundabouts"]
     else:
         if not points or len(points) < 2:
             raise ValueError(
                 "Se requieren al menos 2 puntos cuando offline_demo es False."
             )
         latlon_points = [_extract_lat_lon(p) for p in points]
-        latlon_points = fetch_osm_road_geometry(latlon_points)
+        routing_source = "direct"
+        raw_roundabouts = (
+            [
+                _normalize_roundabout_input(rb, idx)
+                for idx, rb in enumerate(roundabouts)
+            ]
+            if roundabouts is not None
+            else []
+        )
 
     elevations, used_fallback = fetch_elevations(
         latlon_points, offline_demo=offline_demo
     )
     xy_points, origin_ll = project_latlon_to_local_meters(latlon_points)
 
-    x_new, y_new, z_abs, dist, heading, grade = smooth_and_resample_track(
+    x_new, y_new, z_abs, dist, heading, _ = smooth_and_resample_track(
         xy_points=xy_points,
         raw_elevations=elevations,
         spacing_m=spacing_m,
@@ -524,9 +1123,85 @@ def build_track_spec(
         elevation_smoothing=elevation_smoothing,
     )
 
+    # Project roundabouts into local ENU meters and smoothly level entry/exit ramps.
+    rb_road_width = max(float(road_width), ROUNDABOUT_ROAD_WIDTH_MIN_M)
+    staged_roundabouts: list[dict[str, Any]] = []
+    for idx, rb in enumerate(raw_roundabouts):
+        norm_rb = _normalize_roundabout_input(rb, idx)
+        cx, cy = _project_point_to_local(
+            norm_rb["lat"], norm_rb["lon"], origin_ll["lat"], origin_ll["lon"]
+        )
+        nearest_idx = int(np.argmin(np.hypot(x_new - cx, y_new - cy)))
+        z_rb_abs = float(z_abs[nearest_idx])
+        radius = float(norm_rb["radius_m"])
+        inner_radius = max(1.0, radius - rb_road_width * 0.5)
+        outer_radius = radius + rb_road_width * 0.5
+
+        z_abs = _level_centerline_for_roundabout(
+            x_new=x_new,
+            y_new=y_new,
+            z_abs=z_abs,
+            center_x=cx,
+            center_y=cy,
+            z_rb=z_rb_abs,
+            outer_radius=outer_radius,
+            blend_margin=ROUNDABOUT_BLEND_MARGIN_M,
+        )
+        staged_roundabouts.append(
+            {
+                "id": norm_rb["id"],
+                "name": norm_rb["name"],
+                "center_x": cx,
+                "center_y": cy,
+                "z_abs": z_rb_abs,
+                "radius": radius,
+                "road_width": rb_road_width,
+                "inner_radius": inner_radius,
+                "outer_radius": outer_radius,
+                "ring_latlon": norm_rb["ring_latlon"],
+            }
+        )
+
     origin_elevation = _finite_or_zero(float(z_abs[0]))
     z_rel = z_abs - origin_elevation
     z_rel[0] = 0.0
+
+    dz = np.gradient(z_rel)
+    ds = np.maximum(np.gradient(dist), 1e-6)
+    grade = dz / ds
+
+    projected_roundabouts: list[dict[str, Any]] = []
+    for rb in staged_roundabouts:
+        z_rb_rel = round(_finite_or_zero(rb["z_abs"] - origin_elevation), 4)
+        ring_points: list[dict[str, float]] = []
+        for rpt in rb["ring_latlon"]:
+            rx, ry = _project_point_to_local(
+                float(rpt["lat"]),
+                float(rpt["lon"]),
+                origin_ll["lat"],
+                origin_ll["lon"],
+            )
+            ring_points.append(
+                {
+                    "x": round(_finite_or_zero(rx), 4),
+                    "y": round(_finite_or_zero(ry), 4),
+                    "z": z_rb_rel,
+                }
+            )
+        projected_roundabouts.append(
+            {
+                "id": rb["id"],
+                "name": rb["name"],
+                "center_x": round(_finite_or_zero(rb["center_x"]), 4),
+                "center_y": round(_finite_or_zero(rb["center_y"]), 4),
+                "z": z_rb_rel,
+                "radius": round(_finite_or_zero(rb["radius"]), 3),
+                "road_width": round(_finite_or_zero(rb["road_width"]), 3),
+                "inner_radius": round(_finite_or_zero(rb["inner_radius"]), 3),
+                "outer_radius": round(_finite_or_zero(rb["outer_radius"]), 3),
+                "ring_points": ring_points,
+            }
+        )
 
     point_dicts: list[dict[str, float]] = []
     for i in range(len(x_new)):
@@ -550,6 +1225,7 @@ def build_track_spec(
         "elevation_gain_m": round(_finite_or_zero(elevation_gain), 2),
         "max_grade_pct": round(_finite_or_zero(float(np.max(np.abs(grade)) * 100.0)), 2),
         "point_count": len(point_dicts),
+        "roundabout_count": len(projected_roundabouts),
     }
 
     return {
@@ -567,6 +1243,8 @@ def build_track_spec(
         },
         "stats": stats,
         "used_fallback": bool(used_fallback),
+        "routing_source": routing_source,
+        "roundabouts": projected_roundabouts,
         "points": point_dicts,
     }
 
