@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -239,6 +240,8 @@ def _extract_v3_metadata(track_spec: dict[str, Any]) -> dict[str, Any]:
     scenery = track_spec.get("scenery") or {}
     elev_src = str(track_spec.get("elevation_source") or stats.get("elevation_source") or "").strip()
     ortho_src = str(track_spec.get("ortho_source") or stats.get("ortho_source") or "").strip()
+    lidar_src = str(track_spec.get("lidar_source") or stats.get("lidar_source") or "").strip()
+    lidar_points = int(stats.get("lidar_point_count") or stats.get("lidar_points") or 0)
     building_src = str(
         track_spec.get("building_source")
         or stats.get("building_source")
@@ -258,6 +261,8 @@ def _extract_v3_metadata(track_spec: dict[str, Any]) -> dict[str, Any]:
     return {
         "elevation_source": elev_src,
         "ortho_source": ortho_src,
+        "lidar_source": lidar_src,
+        "lidar_points": max(0, lidar_points),
         "building_source": building_src,
         "building_count": max(0, building_count),
         "tree_count": max(0, tree_count),
@@ -267,6 +272,8 @@ def _extract_v3_metadata(track_spec: dict[str, Any]) -> dict[str, Any]:
 def _format_source_label(code: str) -> str:
     labels = {
         "ign_mdt05": "IGN MDT05 (5m)",
+        "ign_pnoa_lidar": "IGN PNOA-LiDAR",
+        "pnoa_lidar": "IGN PNOA-LiDAR",
         "eudem25m": "EU-DEM (25m)",
         "open_meteo": "Open-Meteo",
         "open_elevation": "Open-Elevation",
@@ -411,6 +418,146 @@ def _render_preview_png(track_spec: dict[str, Any], has_kn5: bool = False) -> by
     return _image_to_png_bytes(img)
 
 
+def _tileable_value_noise_np(
+    size: int,
+    period: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Generate a seamless periodic 2D smoothstep value-noise field in [0.0, 1.0]."""
+    grid = rng.random((period, period), dtype=np.float32)
+    coords = (np.arange(size, dtype=np.float32) * float(period)) / float(size)
+    idx0 = np.floor(coords).astype(np.int32) % period
+    idx1 = (idx0 + 1) % period
+    t = coords - np.floor(coords)
+    s = t * t * (3.0 - 2.0 * t)
+
+    sx = s[None, :]
+    sy = s[:, None]
+
+    g00 = grid[idx0[:, None], idx0[None, :]]
+    g10 = grid[idx0[:, None], idx1[None, :]]
+    g01 = grid[idx1[:, None], idx0[None, :]]
+    g11 = grid[idx1[:, None], idx1[None, :]]
+
+    nx0 = g00 + (g10 - g00) * sx
+    nx1 = g01 + (g11 - g01) * sx
+    return (nx0 + (nx1 - nx0) * sy).astype(np.float32)
+
+
+def _height_to_normal_png(height: np.ndarray, strength: float) -> bytes:
+    """Convert a periodic 2D heightfield in [0, 1] into a seamless tangent-space normal map PNG."""
+    h = np.asarray(height, dtype=np.float32)
+    dx = (np.roll(h, -1, axis=1) - np.roll(h, 1, axis=1)) * (0.5 * strength)
+    dy = (np.roll(h, -1, axis=0) - np.roll(h, 1, axis=0)) * (0.5 * strength)
+    nx = -dx
+    ny = -dy
+    nz = np.ones_like(h, dtype=np.float32)
+    inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)
+    rgb = np.stack((nx * inv_len, ny * inv_len, nz * inv_len), axis=-1)
+    rgb_u8 = np.clip((rgb * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    return _image_to_png_bytes(Image.fromarray(rgb_u8, mode="RGB"))
+
+
+def _generate_terrain_detail_and_normal_pngs(size: int = 512) -> tuple[bytes, bytes]:
+    """Generate seamless 512x512 rocky soil/earth detail RGB PNG and matching normal map PNG."""
+    rng = np.random.default_rng(202605)
+    n8 = _tileable_value_noise_np(size, 8, rng)
+    n16 = _tileable_value_noise_np(size, 16, rng)
+    n32 = _tileable_value_noise_np(size, 32, rng)
+    n64 = _tileable_value_noise_np(size, 64, rng)
+    n128 = _tileable_value_noise_np(size, 128, rng)
+    fine = rng.random((size, size), dtype=np.float32)
+
+    height = (
+        0.24 * n8
+        + 0.22 * n16
+        + 0.20 * n32
+        + 0.16 * n64
+        + 0.10 * n128
+        + 0.08 * fine
+    )
+    # Enhance pebble/gravel relief deterministically while staying in [0, 1].
+    pebble = (fine > 0.93).astype(np.float32) * 0.14 - (fine < 0.06).astype(np.float32) * 0.10
+    height = np.clip(height + pebble, 0.0, 1.0)
+
+    # Balanced neutral-earthy rocky soil albedo tuned for ksPerPixelMultiMap (140x tiling).
+    micro = (fine - 0.5) * 20.0
+    rock_mask = (n32 * 0.55 + n64 * 0.45)
+    r = 114.0 + height * 58.0 + rock_mask * 12.0 + micro
+    g = 112.0 + height * 54.0 + rock_mask * 9.0 + micro * 0.95
+    b = 98.0 + height * 46.0 + rock_mask * 6.0 + micro * 0.85
+
+    rgb = np.stack((r, g, b), axis=-1)
+    rgb_u8 = np.clip(rgb + 0.5, 0.0, 255.0).astype(np.uint8)
+    detail_png = _image_to_png_bytes(Image.fromarray(rgb_u8, mode="RGB"))
+    normal_png = _height_to_normal_png(height, strength=5.0)
+    return detail_png, normal_png
+
+
+def _generate_asphalt_normal_png(size: int = 512) -> bytes:
+    """Generate seamless 512x512 asphalt aggregate tangent-space normal map PNG."""
+    rng = np.random.default_rng(202607)
+    macro = _tileable_value_noise_np(size, 16, rng)
+    mid = _tileable_value_noise_np(size, 64, rng)
+    chips = _tileable_value_noise_np(size, 128, rng)
+    grit = rng.random((size, size), dtype=np.float32)
+    height = np.clip(0.12 * macro + 0.22 * mid + 0.30 * chips + 0.36 * grit, 0.0, 1.0)
+    return _height_to_normal_png(height, strength=6.5)
+
+
+def _build_csp_ext_config_ini() -> str:
+    """Build Custom Shaders Patch extension/ext_config.ini for Assetto Corsa."""
+    return (
+        "[INCLUDE: common/materials_track.ini]\n"
+        "\n"
+        "[SHADER_REPLACEMENT_0]\n"
+        "MATERIALS = GRASS_terrain\n"
+        "SHADER = ksPerPixelMultiMap\n"
+        "KEY_0 = ksAmbient\n"
+        "VALUE_0 = 0.22\n"
+        "KEY_1 = ksDiffuse\n"
+        "VALUE_1 = 0.28\n"
+        "KEY_2 = detailUVMultiplier\n"
+        "VALUE_2 = 140\n"
+        "RESOURCE_0 = txDetail\n"
+        "RESOURCE_FILE_0 = terrain_detail.png\n"
+        "RESOURCE_1 = txNormal\n"
+        "RESOURCE_FILE_1 = terrain_detail_nm.png\n"
+        "\n"
+        "[SHADER_REPLACEMENT_1]\n"
+        "MATERIALS = ROAD_asphalt, ROAD_roundabout, ROAD_asphalt_1lane, ROAD_asphalt_3lane, ROAD_asphalt_4lane\n"
+        "KEY_0 = detailUVMultiplier\n"
+        "VALUE_0 = 60\n"
+        "RESOURCE_0 = txNormal\n"
+        "RESOURCE_FILE_0 = asphalt_nm.png\n"
+        "\n"
+        "[GRASS_FX]\n"
+        "GRASS_MATERIALS = GRASS_terrain, GRASS_island\n"
+        "OCCLUDING_MATERIALS = ROAD_asphalt, ROAD_roundabout, ROAD_asphalt_1lane, ROAD_asphalt_3lane, ROAD_asphalt_4lane, GRAVEL_shoulder, KERB_roundabout, BUILDING_wall, BUILDING_wall_warm, BUILDING_wall_ind\n"
+        "TRIM_PERIOD = 365\n"
+        "MASK_MAIN_THRESHOLD = 0.12\n"
+        "SHAPE_SIZE = 1.0, 1.8\n"
+        "SHAPE_TIDY = 0.45\n"
+        "SHAPE_CUT = 0.10\n"
+        "\n"
+        "[LIGHT_SERIES_0]\n"
+        "MESHES = LAMP_posts\n"
+        "COLOR = 255, 204, 140, 0.9\n"
+        "RANGE = 22\n"
+        "SPOT = 130\n"
+        "OFFSET = 0, -0.3, 0\n"
+        "DIRECTION = 0, -1, 0\n"
+        "FADE_AT = 450\n"
+        "FADE_SMOOTH = 80\n"
+        "ACTIVE = 1\n"
+        "\n"
+        "[RAIN_FX]\n"
+        "PUDDLES_MATERIALS = ROAD_asphalt, ROAD_roundabout, ROAD_asphalt_1lane, ROAD_asphalt_3lane, ROAD_asphalt_4lane\n"
+        "SOAKING_MATERIALS = GRASS_terrain, GRASS_island, GRAVEL_shoulder, KERB_roundabout\n"
+        "ROUGH_MATERIALS = BUILDING_wall, BUILDING_wall_warm, BUILDING_wall_ind, BUILDING_roof, BUILDING_roof_tile, BUILDING_roof_ind, TREE_foliage, TREE_bark\n"
+    )
+
+
 def _build_models_ini(slug: str) -> str:
     """Build valid Assetto Corsa models.ini pointing to the exported KN5 file."""
     return (
@@ -521,10 +668,10 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
     lon = float(origin.get("lon", 0.0))
     used_fallback = bool(track_spec.get("used_fallback", False))
 
-    tags = ["point to point", "touge", "rally", "mountain", "generated"]
+    tags = ["point to point", "touge", "rally", "mountain", "generated", "csp"]
     if isinstance(roundabouts, list) and len(roundabouts) > 0:
         tags.append("roundabout")
-    if v3_meta["elevation_source"] == "ign_mdt05":
+    if v3_meta["elevation_source"] in ("ign_mdt05", "ign_pnoa_lidar", "pnoa_lidar") or v3_meta["lidar_source"]:
         tags.append("lidar")
     if v3_meta["ortho_source"] in ("ign_pnoa", "esri_world_imagery"):
         tags.append("orthophoto")
@@ -538,6 +685,11 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
     meta_bits: list[str] = []
     if v3_meta["elevation_source"]:
         meta_bits.append(f"elevación {_format_source_label(v3_meta['elevation_source'])}")
+    if v3_meta["lidar_source"] or v3_meta["lidar_points"] > 0:
+        lidar_desc = f"LiDAR {_format_source_label(v3_meta['lidar_source'] or 'pnoa_lidar')}"
+        if v3_meta["lidar_points"] > 0:
+            lidar_desc += f" ({v3_meta['lidar_points']} pts)"
+        meta_bits.append(lidar_desc)
     if v3_meta["ortho_source"]:
         meta_bits.append(f"ortofoto {_format_source_label(v3_meta['ortho_source'])}")
     if v3_meta["building_count"] > 0 or v3_meta["tree_count"] > 0:
@@ -552,6 +704,10 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
         meta_bits.append(f"edificios {_format_source_label(v3_meta['building_source'])}")
     if meta_bits:
         desc += " Fuentes: " + ", ".join(meta_bits) + "."
+    desc += (
+        " Incluye extensión CSP (ext_config.ini): GrassFX, Detail Maps, mapas normales"
+        " (asfalto y terreno), RainFX e iluminación nocturna de farolas."
+    )
     if used_fallback:
         desc += " Incluye perfil de demostración/fallback offline."
 
@@ -576,8 +732,27 @@ def _build_readme_kseditor(
     name: str,
     has_fbx: bool,
     has_kn5: bool = False,
+    v3_meta: dict[str, Any] | None = None,
 ) -> str:
     """Build concise Spanish installation/import instructions."""
+    lidar_line = ""
+    if v3_meta and (v3_meta.get("lidar_source") or v3_meta.get("lidar_points", 0) > 0):
+        src_lbl = _format_source_label(str(v3_meta.get("lidar_source") or "pnoa_lidar"))
+        pts = int(v3_meta.get("lidar_points") or 0)
+        lidar_line = (
+            f"Datos PNOA-LiDAR integrados: {src_lbl}"
+            + (f" ({pts} puntos)" if pts > 0 else "")
+            + "\n"
+        )
+
+    csp_section = (
+        "Extensión Custom Shaders Patch (CSP) incluida en extension/:\n"
+        "   - extension/ext_config.ini        (GrassFX, RainFX, Detail/Normal Maps, farolas nocturnas)\n"
+        "   - extension/terrain_detail.png    (textura de detalle roca/tierra 512x512 seamless)\n"
+        "   - extension/terrain_detail_nm.png (mapa normal de terreno 512x512 seamless)\n"
+        "   - extension/asphalt_nm.png        (mapa normal de árido de asfalto 512x512 seamless)\n\n"
+    )
+
     if has_kn5:
         fbx_note = (
             f"Además se incluye el archivo fuente opcional content/tracks/{slug}/{slug}.fbx "
@@ -589,7 +764,8 @@ def _build_readme_kseditor(
             f"INSTALACIÓN DIRECTA EN CONTENT MANAGER — {name}\n"
             "============================================================\n\n"
             f"Archivo listo para jugar: content/tracks/{slug}/{slug}.kn5\n"
-            f"Manifiesto incluido: content/tracks/{slug}/models.ini\n\n"
+            f"Manifiesto incluido: content/tracks/{slug}/models.ini\n"
+            f"{lidar_line}\n"
             "Este archivo .zip ya contiene el modelo .kn5 binario generado automáticamente.\n"
             "NO es necesario abrir ksEditor manualmente.\n\n"
             "1. Arrastra este archivo .zip directamente sobre la ventana de Content Manager\n"
@@ -597,13 +773,14 @@ def _build_readme_kseditor(
             "2. En Content Manager, pulsa 'Install' para completar la instalación.\n"
             "3. Selecciona el circuito en modo Practice o Hotlap y sal a rodar.\n\n"
             "Objetos incluidos en el .kn5:\n"
-            "   - 1ROAD_asphalt / 1ROAD_roundabout_* (superficie ROAD)\n"
-            "   - 1GRAVEL_shoulder                   (superficie GRAVEL)\n"
-            "   - 1GRASS_terrain / 1GRASS_island_*   (superficie GRASS)\n"
-            "   - 1KERB_island_*                     (superficie KERB)\n"
-            "   - 1WALL_guardrail / 1WALL_buildings  (superficie WALL)\n"
+            "   - 1ROAD_asphalt / 1ROAD_asphalt_* / 1ROAD_roundabout_* (superficie ROAD multicarril)\n"
+            "   - 1GRAVEL_shoulder                                     (superficie GRAVEL)\n"
+            "   - 1GRASS_terrain / 1GRASS_terrain_far / 1GRASS_island_* (superficie GRASS)\n"
+            "   - 1KERB_island_*                                       (superficie KERB)\n"
+            "   - 1WALL_guardrail / 1WALL_buildings* / ROOF_buildings* (superficie WALL + 3 estilos)\n"
             "   - Empties: AC_START_0, AC_PIT_0, AC_HOTLAP_START_0,\n"
             "     AC_TIME_0_L, AC_TIME_0_R, AC_TIME_1_L, AC_TIME_1_R\n\n"
+            f"{csp_section}"
             f"{fbx_note}\n"
         )
 
@@ -615,12 +792,14 @@ def _build_readme_kseditor(
     return (
         f"INSTRUCCIONES DE IMPORTACIÓN EN KSEDITOR — {name}\n"
         "============================================================\n\n"
-        f"{fbx_note}\n\n"
+        f"{fbx_note}\n"
+        f"{lidar_line}\n"
         "1. Abre ksEditor (incluido en el SDK de Assetto Corsa: sdk/editor/ksEditor.exe).\n"
         f"2. Pulsa File -> Open FBX y selecciona: {slug}.fbx\n"
         "3. Verifica los objetos importados:\n"
-        "   - 1ROAD_asphalt  (malla física de carretera -> superficie ROAD)\n"
+        "   - 1ROAD_asphalt / 1ROAD_asphalt_* (mallas físicas de carretera -> superficie ROAD)\n"
         "   - 1GRASS_terrain (malla física de arcén/terreno -> superficie GRASS)\n"
+        "   - 1WALL_buildings* / ROOF_buildings* (edificios en 3 estilos españoles/canarios)\n"
         "   - Empties: AC_START_0, AC_PIT_0, AC_HOTLAP_START_0,\n"
         "     AC_TIME_0_L, AC_TIME_0_R, AC_TIME_1_L, AC_TIME_1_R\n"
         "4. Revisa la orientación de los empties (si el coche mira al revés, gira AC_START_0\n"
@@ -629,7 +808,8 @@ def _build_readme_kseditor(
         f"6. Pulsa File -> Save KN5 y guarda el archivo como:\n"
         f"   content/tracks/{slug}/{slug}.kn5\n"
         f"7. Copia la carpeta content/tracks/{slug}/ dentro de la instalación de Assetto Corsa\n"
-        "   (o arrastra el archivo .zip directamente a Content Manager una vez añadido el .kn5).\n"
+        "   (o arrastra el archivo .zip directamente a Content Manager una vez añadido el .kn5).\n\n"
+        f"{csp_section}"
     )
 
 
@@ -680,12 +860,18 @@ def package_track(
     fbx_file = Path(fbx_path) if fbx_path is not None else None
     include_fbx = bool(fbx_file is not None and fbx_file.is_file())
 
+    v3_meta = _extract_v3_metadata(track_spec)
     map_png_bytes, map_ini_text = _render_map_and_ini(points, roundabouts=roundabouts)
     outline_png_bytes = _render_outline_png(points, roundabouts=roundabouts)
     preview_png_bytes = _render_preview_png(track_spec, has_kn5=include_kn5)
     surfaces_ini_text = _build_surfaces_ini()
     ui_track_data = _build_ui_track_json(track_spec, slug)
-    readme_text = _build_readme_kseditor(slug, name, include_fbx, has_kn5=include_kn5)
+    readme_text = _build_readme_kseditor(
+        slug, name, include_fbx, has_kn5=include_kn5, v3_meta=v3_meta
+    )
+    ext_config_ini = _build_csp_ext_config_ini()
+    terrain_detail_png, terrain_detail_nm_png = _generate_terrain_detail_and_normal_pngs(size=512)
+    asphalt_nm_png = _generate_asphalt_normal_png(size=512)
 
     with zipfile.ZipFile(out_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         if include_kn5 and kn5_file is not None:
@@ -698,6 +884,19 @@ def package_track(
         zf.writestr(_normalize_arc_path(f"{root_prefix}/map.png"), map_png_bytes)
         zf.writestr(_normalize_arc_path(f"{root_prefix}/data/map.ini"), map_ini_text)
         zf.writestr(_normalize_arc_path(f"{root_prefix}/data/surfaces.ini"), surfaces_ini_text)
+        zf.writestr(_normalize_arc_path(f"{root_prefix}/extension/ext_config.ini"), ext_config_ini)
+        zf.writestr(
+            _normalize_arc_path(f"{root_prefix}/extension/terrain_detail.png"),
+            terrain_detail_png,
+        )
+        zf.writestr(
+            _normalize_arc_path(f"{root_prefix}/extension/terrain_detail_nm.png"),
+            terrain_detail_nm_png,
+        )
+        zf.writestr(
+            _normalize_arc_path(f"{root_prefix}/extension/asphalt_nm.png"),
+            asphalt_nm_png,
+        )
         zf.writestr(
             _normalize_arc_path(f"{root_prefix}/ui/ui_track.json"),
             json.dumps(ui_track_data, indent=2, ensure_ascii=False),

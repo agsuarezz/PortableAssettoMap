@@ -47,10 +47,17 @@ DEFAULT_TEXTURES: tuple[str, ...] = (
 )
 
 SCENERY_TEXTURES: tuple[str, ...] = (
+    "asphalt_1lane.png",
+    "asphalt_3lane.png",
+    "asphalt_4lane.png",
     "gravel.png",
     "guardrail.png",
     "building_wall.png",
     "building_roof.png",
+    "building_wall_warm.png",
+    "building_roof_tile.png",
+    "building_wall_ind.png",
+    "building_roof_ind.png",
     "tree_bark.png",
     "tree_foliage.png",
     "chevron.png",
@@ -106,6 +113,24 @@ DEFAULT_MATERIALS: tuple[dict[str, Any], ...] = (
 
 OPTIONAL_MATERIALS: tuple[dict[str, Any], ...] = (
     {
+        "name": "ROAD_asphalt_1lane",
+        "shader": "ksPerPixel",
+        "texture": "asphalt_1lane.png",
+        "properties": _std_mat_props(0.20, 0.28, 0.06, 18.0, 0.0),
+    },
+    {
+        "name": "ROAD_asphalt_3lane",
+        "shader": "ksPerPixel",
+        "texture": "asphalt_3lane.png",
+        "properties": _std_mat_props(0.20, 0.28, 0.06, 18.0, 0.0),
+    },
+    {
+        "name": "ROAD_asphalt_4lane",
+        "shader": "ksPerPixel",
+        "texture": "asphalt_4lane.png",
+        "properties": _std_mat_props(0.20, 0.28, 0.06, 18.0, 0.0),
+    },
+    {
         "name": "GRASS_island",
         "shader": "ksPerPixel",
         "texture": "grass.png",
@@ -133,7 +158,31 @@ OPTIONAL_MATERIALS: tuple[dict[str, Any], ...] = (
         "name": "BUILDING_roof",
         "shader": "ksPerPixel",
         "texture": "building_roof.png",
-        "properties": _std_mat_props(0.20, 0.26, 0.04, 10.0, 0.0),
+        "properties": _std_mat_props(0.19, 0.25, 0.04, 10.0, 0.0),
+    },
+    {
+        "name": "BUILDING_wall_warm",
+        "shader": "ksPerPixel",
+        "texture": "building_wall_warm.png",
+        "properties": _std_mat_props(0.22, 0.30, 0.03, 8.0, 0.0),
+    },
+    {
+        "name": "BUILDING_roof_tile",
+        "shader": "ksPerPixel",
+        "texture": "building_roof_tile.png",
+        "properties": _std_mat_props(0.20, 0.27, 0.04, 10.0, 0.0),
+    },
+    {
+        "name": "BUILDING_wall_ind",
+        "shader": "ksPerPixel",
+        "texture": "building_wall_ind.png",
+        "properties": _std_mat_props(0.20, 0.28, 0.08, 16.0, 0.0),
+    },
+    {
+        "name": "BUILDING_roof_ind",
+        "shader": "ksPerPixel",
+        "texture": "building_roof_ind.png",
+        "properties": _std_mat_props(0.18, 0.25, 0.12, 22.0, 0.0),
     },
     {
         "name": "TREE_bark",
@@ -231,16 +280,25 @@ def _encode_png_rgb(width: int, height: int, rows: list[bytes]) -> bytes:
     return PNG_MAGIC + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", compressed) + _chunk(b"IEND", b"")
 
 
-def _generate_asphalt_png(size: int = 512, with_centerline: bool = True) -> bytes:
-    """Generate seamless tileable dark asphalt PNG with aggregate grain, wear lanes, and markings."""
+def _generate_asphalt_png(
+    size: int = 512,
+    with_centerline: bool = True,
+    lanes: int = 2,
+) -> bytes:
+    """Generate seamless tileable dark asphalt PNG with aggregate grain, wear lanes, and markings.
+
+    Supported lane layouts (when ``with_centerline`` is True):
+    - ``lanes == 1``: 1-lane mountain road (solid white edge lines, NO centerline).
+    - ``lanes == 2``: 2-lane default road (solid double edge lines + dashed centerline).
+    - ``lanes == 3``: 3-lane road (solid edges + 2 dashed inner dividers at 1/3 and 2/3).
+    - ``lanes == 4``: 4-lane road (solid edges + double solid center line + 2 dashed dividers at 1/4 and 3/4).
+    """
     rows: list[bytes] = []
     scale = size / 256.0
-    lane_l = 0.285 * size
-    lane_r = 0.715 * size
-    lane_w = 24.0 * scale
+    lane_count = max(1, min(4, int(lanes))) if with_centerline else 0
     dash_period = max(int(round(32 * scale)), 8)
 
-    # Double white side line bands (relative to size).
+    # Edge line bands (relative to size).
     outer_l0 = int(round(6 * scale))
     outer_l1 = int(round(10 * scale))
     inner_l0 = int(round(13 * scale))
@@ -251,13 +309,37 @@ def _generate_asphalt_png(size: int = 512, with_centerline: bool = True) -> byte
     inner_r1 = size - 1 - inner_l0
 
     center_half = max(int(round(3 * scale)), 2)
+    divider_half = max(int(round(2 * scale)), 2)
+    dbl_offset = max(int(round(4 * scale)), 3)
+    dbl_thick = max(int(round(3 * scale)), 2)
     mid = size // 2
     macro_cell = max(int(round(32 * scale)), 8)
     micro_cell = max(int(round(8 * scale)), 2)
 
+    # Precompute dashed divider centers and tire wear centers per lane layout.
+    dashed_centers: list[int] = []
+    wear_centers: list[float] = []
+    wear_half_w = 24.0 * scale
+    if lane_count == 1:
+        wear_centers = [0.34 * size, 0.66 * size]
+        wear_half_w = 20.0 * scale
+    elif lane_count == 2:
+        dashed_centers = [mid]
+        wear_centers = [0.285 * size, 0.715 * size]
+    elif lane_count == 3:
+        dashed_centers = [int(round(size / 3.0)), int(round(2.0 * size / 3.0))]
+        wear_centers = [size / 6.0, 0.5 * size, 5.0 * size / 6.0]
+        wear_half_w = 18.0 * scale
+    elif lane_count == 4:
+        dashed_centers = [int(round(0.25 * size)), int(round(0.75 * size))]
+        wear_centers = [0.125 * size, 0.375 * size, 0.625 * size, 0.875 * size]
+        wear_half_w = 14.0 * scale
+
+    use_double_edge = lane_count in (0, 2)
+
     for y in range(size):
         row = bytearray(size * 3)
-        dash_on = ((y // dash_period) % 2) == 0 if with_centerline else False
+        dash_on = ((y // dash_period) % 2) == 0 if lane_count in (2, 3, 4) else False
         for x in range(size):
             grain = _hash2d(x, y, size, seed=11) * 18.0 - 9.0
             agg = _hash2d(x, y, size, seed=17)
@@ -265,35 +347,58 @@ def _generate_asphalt_png(size: int = 512, with_centerline: bool = True) -> byte
             macro = _tileable_value_noise(x, y, size, macro_cell, seed=23) * 14.0 - 7.0
             micro = _tileable_value_noise(x, y, size, micro_cell, seed=37) * 10.0 - 5.0
 
-            # Subtle darker tire-track wear lanes on straight roads.
+            # Subtle darker tire-track wear lanes centered in each lane.
             lane_darken = 0.0
-            if with_centerline:
-                d_left = abs(x - lane_l)
-                d_right = abs(x - lane_r)
-                if d_left < lane_w:
-                    lane_darken = max(lane_darken, (1.0 - d_left / lane_w) * 11.5)
-                if d_right < lane_w:
-                    lane_darken = max(lane_darken, (1.0 - d_right / lane_w) * 11.5)
+            if wear_centers:
+                for wc in wear_centers:
+                    dw = abs(x - wc)
+                    if dw < wear_half_w:
+                        lane_darken = max(lane_darken, (1.0 - dw / wear_half_w) * 11.5)
 
             base = 52.0 + grain + agg_boost + macro + micro - lane_darken
             r = base
             g = base + 1.0
             b = base + 3.0
 
-            # Crisp double white side lines.
-            on_edge_line = (
-                (outer_l0 <= x <= outer_l1)
-                or (inner_l0 <= x <= inner_l1)
-                or (outer_r0 <= x <= outer_r1)
-                or (inner_r0 <= x <= inner_r1)
-            )
+            # Solid white edge lines.
+            if use_double_edge:
+                on_edge_line = (
+                    (outer_l0 <= x <= outer_l1)
+                    or (inner_l0 <= x <= inner_l1)
+                    or (outer_r0 <= x <= outer_r1)
+                    or (inner_r0 <= x <= inner_r1)
+                )
+            else:
+                on_edge_line = (outer_l0 <= x <= inner_l0) or (inner_r1 <= x <= outer_r1)
+
+            # Double solid center line for 4-lane highway.
+            on_double_center = False
+            if lane_count == 4:
+                on_double_center = (
+                    (mid - dbl_offset - dbl_thick <= x <= mid - dbl_offset)
+                    or (mid + dbl_offset <= x <= mid + dbl_offset + dbl_thick)
+                )
+
+            # Dashed lane dividers (centerline for 2-lane, 1/3 & 2/3 for 3-lane, 1/4 & 3/4 for 4-lane).
+            on_dashed = False
+            if dash_on and dashed_centers:
+                dh = center_half if lane_count == 2 else divider_half
+                for dc in dashed_centers:
+                    if dc - dh <= x <= dc + dh - 1:
+                        on_dashed = True
+                        break
+
             if on_edge_line:
                 paint_noise = _hash2d(x, y, size, seed=53) * 14.0
                 r = 232.0 - paint_noise
                 g = 232.0 - paint_noise
                 b = 228.0 - paint_noise
-            # Dashed white centerline.
-            elif with_centerline and dash_on and (mid - center_half <= x <= mid + center_half - 1):
+            elif on_double_center:
+                paint_noise = _hash2d(x, y, size, seed=67) * 14.0
+                r = 236.0 - paint_noise
+                g = 234.0 - paint_noise
+                b = 226.0 - paint_noise
+            elif on_dashed:
                 paint_noise = _hash2d(x, y, size, seed=71) * 16.0
                 r = 236.0 - paint_noise
                 g = 234.0 - paint_noise
@@ -486,7 +591,35 @@ def _generate_building_wall_png(size: int = 256) -> bytes:
 
 
 def _generate_building_roof_png(size: int = 256) -> bytes:
-    """Generate seamless muted Mediterranean terracotta roof tile texture."""
+    """Generate flat volcanic basalt/slate Canarian roof texture (no blowout under Pure/Sol)."""
+    rows: list[bytes] = []
+    panel_step = 64
+    for y in range(size):
+        row = bytearray(size * 3)
+        ly = y % panel_step
+        in_seam_y = ly < 2
+        for x in range(size):
+            lx = x % panel_step
+            in_seam_x = lx < 2
+            coarse = _tileable_value_noise(x, y, size, 32, seed=629) * 20.0 - 10.0
+            mid = _tileable_value_noise(x, y, size, 12, seed=641) * 16.0 - 8.0
+            grit = _hash2d(x, y, size, seed=653) * 16.0 - 8.0
+            panel_var = (_hash2d(x // panel_step, y // panel_step, 16, seed=661) - 0.5) * 14.0
+            seam = -16.0 if (in_seam_x or in_seam_y) else 0.0
+            base = 76.0 + coarse + mid + grit + panel_var + seam
+            r = base + 3.0
+            g = base + 1.0
+            b = base + 2.0
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_building_roof_tile_png(size: int = 256) -> bytes:
+    """Generate seamless muted Mediterranean terracotta Spanish roof tile texture."""
     rows: list[bytes] = []
     tile_w = 16
     tile_h = 32
@@ -506,6 +639,146 @@ def _generate_building_roof_png(size: int = 256) -> bytes:
             r = 146.0 + arch + overlap_shade + tile_var + weather + grain
             g = 82.0 + arch * 0.55 + overlap_shade * 0.65 + tile_var * 0.55 + weather * 0.6 + grain * 0.6
             b = 60.0 + arch * 0.35 + overlap_shade * 0.45 + tile_var * 0.35 + weather * 0.5 + grain * 0.5
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_building_wall_warm_png(size: int = 256) -> bytes:
+    """Generate warm Mediterranean ochre/terracotta stucco facade with louvered shuttered windows."""
+    rows: list[bytes] = []
+    cell_x = 64
+    cell_y = 64
+    for y in range(size):
+        row = bytearray(size * 3)
+        ly = y % cell_y
+        in_cornice = y < 10
+        in_plinth = y >= size - 18
+        in_floor_band = ly < 4 or ly >= cell_y - 3
+        in_win_y = (16 <= ly <= 44) and not in_cornice and not in_plinth
+        in_sill_y = (45 <= ly <= 48) and not in_cornice and not in_plinth
+        for x in range(size):
+            lx = x % cell_x
+            in_win_x = 22 <= lx <= 42
+            in_shutter_x = (12 <= lx <= 21) or (43 <= lx <= 52)
+            in_sill_x = 12 <= lx <= 52
+            stucco = _tileable_value_noise(x, y, size, 16, seed=547) * 18.0 - 9.0
+            coarse = _tileable_value_noise(x, y, size, 32, seed=557) * 14.0 - 7.0
+            fine = _hash2d(x, y, size, seed=563) * 8.0 - 4.0
+
+            if in_plinth:
+                stone = _tileable_value_noise(x, y, size, 8, seed=569) * 16.0 - 8.0
+                r = 124.0 + stone + fine
+                g = 108.0 + stone + fine
+                b = 92.0 + stone + fine
+            elif in_cornice:
+                shade = -18.0 if y >= 7 else 6.0
+                r = 166.0 + shade + fine * 0.6
+                g = 124.0 + shade + fine * 0.6
+                b = 88.0 + shade + fine * 0.6
+            elif in_shutter_x and in_win_y:
+                # Louvered dark Mediterranean olive-green timber shutters.
+                louver = -14.0 if (ly % 4 == 0) else 6.0
+                border = -12.0 if (lx in (12, 21, 43, 52) or ly in (16, 44)) else 0.0
+                r = 52.0 + louver * 0.7 + border + fine * 0.4
+                g = 72.0 + louver + border + fine * 0.4
+                b = 54.0 + louver * 0.7 + border + fine * 0.4
+            elif in_win_x and in_win_y:
+                if lx <= 23 or lx >= 41 or ly <= 17 or ly >= 43:
+                    r, g, b = 92.0 + fine * 0.4, 72.0 + fine * 0.4, 54.0 + fine * 0.4
+                elif 31 <= lx <= 33 or 29 <= ly <= 31:
+                    r, g, b = 108.0, 88.0, 68.0
+                else:
+                    gloss = (1.0 - (ly - 18) / 26.0) * 18.0
+                    r = 34.0 + gloss * 0.55 + fine * 0.4
+                    g = 42.0 + gloss * 0.68 + fine * 0.4
+                    b = 56.0 + gloss * 0.85 + fine * 0.4
+            elif in_sill_x and in_sill_y:
+                r = 152.0 + stucco * 0.4 + fine * 0.4
+                g = 122.0 + stucco * 0.4 + fine * 0.4
+                b = 96.0 + stucco * 0.4 + fine * 0.4
+            elif in_floor_band:
+                r = 160.0 + stucco * 0.5
+                g = 118.0 + stucco * 0.5
+                b = 82.0 + stucco * 0.5
+            else:
+                # Calibrated warm ochre/terracotta stucco (avoids clipping in AC daylight).
+                r = 192.0 + stucco + coarse * 0.7 + fine
+                g = 138.0 + stucco * 0.85 + coarse * 0.6 + fine
+                b = 94.0 + stucco * 0.70 + coarse * 0.5 + fine
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_building_wall_ind_png(size: int = 256) -> bytes:
+    """Generate precast concrete + corrugated steel industrial warehouse facade."""
+    rows: list[bytes] = []
+    two_pi = 2.0 * math.pi
+    for y in range(size):
+        row = bytearray(size * 3)
+        in_plinth = y >= size - 68
+        in_clerestory = 34 <= y <= 54
+        in_trim = y < 10 or (55 <= y <= 58) or (size - 72 <= y <= size - 69)
+        rib = math.sin((y / float(size)) * two_pi * 24.0)
+        for x in range(size):
+            seam_x = (x % 64) < 2
+            coarse = _tileable_value_noise(x, y, size, 32, seed=577) * 14.0 - 7.0
+            fine = _hash2d(x, y, size, seed=587) * 10.0 - 5.0
+            seam = -16.0 if seam_x else 0.0
+
+            if in_trim:
+                base = 78.0 + coarse * 0.5 + fine * 0.5
+                r, g, b = base - 2.0, base + 2.0, base + 8.0
+            elif in_clerestory:
+                mullion = (x % 32) < 3
+                if mullion:
+                    r, g, b = 72.0, 76.0, 82.0
+                else:
+                    gloss = (1.0 - (y - 34) / 20.0) * 18.0
+                    r = 44.0 + gloss * 0.6 + fine * 0.4
+                    g = 54.0 + gloss * 0.75 + fine * 0.4
+                    b = 68.0 + gloss * 0.95 + fine * 0.4
+            elif in_plinth:
+                # Weathered precast concrete lower wall.
+                stain = _tileable_value_noise(x, y, size, 16, seed=593) * 18.0 - 9.0
+                base = 122.0 + stain + coarse * 0.5 + fine + seam
+                r, g, b = base, base - 1.0, base - 3.0
+            else:
+                # Corrugated galvanized industrial cladding.
+                corrug = math.sin((x / float(size)) * two_pi * 32.0) * 11.0
+                base = 148.0 + corrug + rib * 2.5 + coarse * 0.6 + fine * 0.6 + seam
+                r, g, b = base - 2.0, base + 1.0, base + 5.0
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_building_roof_ind_png(size: int = 256) -> bytes:
+    """Generate ribbed slate-blue-grey corrugated metal industrial roof texture."""
+    rows: list[bytes] = []
+    two_pi = 2.0 * math.pi
+    for y in range(size):
+        row = bytearray(size * 3)
+        seam_y = (y % 64) < 2
+        seam_shade = -18.0 if seam_y else 0.0
+        for x in range(size):
+            rib = math.sin((x / float(size)) * two_pi * 24.0) * 14.0
+            weather = _tileable_value_noise(x, y, size, 32, seed=673) * 16.0 - 8.0
+            grain = _hash2d(x, y, size, seed=683) * 8.0 - 4.0
+            base = 84.0 + rib + weather + grain + seam_shade
+            r = base - 4.0
+            g = base + 1.0
+            b = base + 8.0
             idx = x * 3
             row[idx] = _clamp_u8(r)
             row[idx + 1] = _clamp_u8(g)
@@ -639,10 +912,17 @@ def _generate_lamp_metal_png(size: int = 64) -> bytes:
 
 
 def _generate_texture_by_name(tex_name: str, base_size: int = 256) -> bytes:
+    asphalt_size = 512 if base_size == 256 else base_size
     if tex_name == "asphalt.png":
-        return _generate_asphalt_png(size=512 if base_size == 256 else base_size, with_centerline=True)
+        return _generate_asphalt_png(size=asphalt_size, with_centerline=True, lanes=2)
+    if tex_name == "asphalt_1lane.png":
+        return _generate_asphalt_png(size=512, with_centerline=True, lanes=1)
+    if tex_name == "asphalt_3lane.png":
+        return _generate_asphalt_png(size=512, with_centerline=True, lanes=3)
+    if tex_name == "asphalt_4lane.png":
+        return _generate_asphalt_png(size=512, with_centerline=True, lanes=4)
     if tex_name == "asphalt_roundabout.png":
-        return _generate_asphalt_png(size=base_size, with_centerline=False)
+        return _generate_asphalt_png(size=base_size, with_centerline=False, lanes=0)
     if tex_name == "grass.png":
         return _generate_grass_png(size=base_size)
     if tex_name == "kerb.png":
@@ -655,6 +935,14 @@ def _generate_texture_by_name(tex_name: str, base_size: int = 256) -> bytes:
         return _generate_building_wall_png(size=256)
     if tex_name == "building_roof.png":
         return _generate_building_roof_png(size=256)
+    if tex_name == "building_wall_warm.png":
+        return _generate_building_wall_warm_png(size=256)
+    if tex_name == "building_roof_tile.png":
+        return _generate_building_roof_tile_png(size=256)
+    if tex_name == "building_wall_ind.png":
+        return _generate_building_wall_ind_png(size=256)
+    if tex_name == "building_roof_ind.png":
+        return _generate_building_roof_ind_png(size=256)
     if tex_name == "tree_bark.png":
         return _generate_tree_bark_png(size=128)
     if tex_name == "tree_foliage.png":
@@ -764,10 +1052,17 @@ def _resolve_material_index(obj: Any, mat_index_by_name: dict[str, int]) -> int:
             return mat_index_by_name[mat.name]
     name_upper = obj.name.upper()
     fallback_rules = (
+        ("ASPHALT_1LANE", "ROAD_asphalt_1lane"),
+        ("ASPHALT_3LANE", "ROAD_asphalt_3lane"),
+        ("ASPHALT_4LANE", "ROAD_asphalt_4lane"),
         ("GRAVEL", "GRAVEL_shoulder"),
         ("GUARDRAIL", "WALL_guardrail"),
-        ("BUILDING", "BUILDING_wall"),
+        ("ROOF_BUILDINGS_TILE", "BUILDING_roof_tile"),
+        ("ROOF_BUILDINGS_IND", "BUILDING_roof_ind"),
         ("ROOF", "BUILDING_roof"),
+        ("BUILDINGS_WARM", "BUILDING_wall_warm"),
+        ("BUILDINGS_IND", "BUILDING_wall_ind"),
+        ("BUILDING", "BUILDING_wall"),
         ("TRUNK", "TREE_bark"),
         ("BARK", "TREE_bark"),
         ("CANOP", "TREE_foliage"),
@@ -803,9 +1098,16 @@ def _collect_required_material_names(mesh_objects: list[Any]) -> set[str]:
             continue
         name_upper = obj.name.upper()
         for token, mat_name in (
+            ("ASPHALT_1LANE", "ROAD_asphalt_1lane"),
+            ("ASPHALT_3LANE", "ROAD_asphalt_3lane"),
+            ("ASPHALT_4LANE", "ROAD_asphalt_4lane"),
             ("GRAVEL", "GRAVEL_shoulder"),
             ("GUARDRAIL", "WALL_guardrail"),
+            ("ROOF_BUILDINGS_TILE", "BUILDING_roof_tile"),
+            ("ROOF_BUILDINGS_IND", "BUILDING_roof_ind"),
             ("ROOF", "BUILDING_roof"),
+            ("BUILDINGS_WARM", "BUILDING_wall_warm"),
+            ("BUILDINGS_IND", "BUILDING_wall_ind"),
             ("BUILDING", "BUILDING_wall"),
             ("TRUNK", "TREE_bark"),
             ("BARK", "TREE_bark"),
