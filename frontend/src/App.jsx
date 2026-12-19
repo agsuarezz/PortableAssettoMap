@@ -6,6 +6,7 @@ import {
   fetchJobStatus,
   fetchRoutePreview,
   submitGenerateJob,
+  uploadLidarFile,
 } from "./api.js";
 import ControlPanel from "./components/ControlPanel.jsx";
 import TrackMap from "./components/TrackMap.jsx";
@@ -40,6 +41,9 @@ export default function App() {
   const [snapToRoad, setSnapToRoad] = useState(true);
   const [includeOrtho, setIncludeOrtho] = useState(true);
   const [includeScenery, setIncludeScenery] = useState(true);
+  const [lidarInfo, setLidarInfo] = useState(null);
+  const [isUploadingLidar, setIsUploadingLidar] = useState(false);
+  const [lidarError, setLidarError] = useState("");
   const [routePreview, setRoutePreview] = useState(null);
   const [isRouting, setIsRouting] = useState(false);
   const [routingHint, setRoutingHint] = useState("");
@@ -282,8 +286,44 @@ export default function App() {
     setFitBoundsToken((prev) => prev + 1);
   }, [isBusy]);
 
+  const handleUploadLidar = useCallback(
+    async (file) => {
+      if (!file || isBusy || isUploadingLidar) return;
+      const lowerName = (file.name || "").toLowerCase();
+      if (!lowerName.endsWith(".las") && !lowerName.endsWith(".laz")) {
+        setLidarError(
+          "Formato no compatible. Selecciona un archivo .las o .laz."
+        );
+        return;
+      }
+
+      setLidarError("");
+      setIsUploadingLidar(true);
+      try {
+        const refPoint = points.length > 0 ? points[0] : null;
+        const data = await uploadLidarFile(file, refPoint);
+        setLidarInfo(data);
+      } catch (err) {
+        const message =
+          err instanceof TypeError
+            ? `No se pudo conectar con el backend en ${API_BASE_URL} al subir el archivo LiDAR.`
+            : err?.message || "No se pudo procesar la nube LiDAR.";
+        setLidarError(message);
+      } finally {
+        setIsUploadingLidar(false);
+      }
+    },
+    [isBusy, isUploadingLidar, points]
+  );
+
+  const handleClearLidar = useCallback(() => {
+    if (isBusy || isUploadingLidar) return;
+    setLidarInfo(null);
+    setLidarError("");
+  }, [isBusy, isUploadingLidar]);
+
   const handleSubmit = useCallback(async () => {
-    if (!canSubmit || isBusy) return;
+    if (!canSubmit || isBusy || isUploadingLidar) return;
 
     stopPolling();
     pollErrorsRef.current = 0;
@@ -306,6 +346,7 @@ export default function App() {
           : null,
         include_ortho: Boolean(includeOrtho),
         include_scenery: Boolean(includeScenery),
+        lidar_id: lidarInfo?.lidar_id || null,
       });
 
       setJob(response);
@@ -333,6 +374,8 @@ export default function App() {
     snapToRoad,
     includeOrtho,
     includeScenery,
+    lidarInfo,
+    isUploadingLidar,
     routePreview,
     pollJob,
   ]);
@@ -354,6 +397,11 @@ export default function App() {
         onIncludeOrthoChange={setIncludeOrtho}
         includeScenery={includeScenery}
         onIncludeSceneryChange={setIncludeScenery}
+        lidarInfo={lidarInfo}
+        isUploadingLidar={isUploadingLidar}
+        lidarError={lidarError}
+        onUploadLidar={handleUploadLidar}
+        onClearLidar={handleClearLidar}
         routePreview={routePreview}
         isRouting={isRouting}
         routingHint={routingHint}
@@ -379,6 +427,11 @@ export default function App() {
         onIncludeOrthoChange={setIncludeOrtho}
         includeScenery={includeScenery}
         onIncludeSceneryChange={setIncludeScenery}
+        lidarInfo={lidarInfo}
+        isUploadingLidar={isUploadingLidar}
+        lidarError={lidarError}
+        onUploadLidar={handleUploadLidar}
+        onClearLidar={handleClearLidar}
         routePreview={routePreview}
         isRouting={isRouting}
         routingHint={routingHint}

@@ -71,6 +71,19 @@ export default function JobStatusCard({ job }) {
     ? Number(job.tree_count)
     : 0;
   const hasScenery = buildingCount > 0 || treeCount > 0;
+  const maxLanes =
+    Number.isFinite(Number(job.max_lanes)) && Number(job.max_lanes) > 0
+      ? Number(job.max_lanes)
+      : 2;
+  const lidarUsed = Boolean(job.lidar_used);
+  const lidarBuildingsRefined = Number.isFinite(
+    Number(job.lidar_buildings_refined)
+  )
+    ? Number(job.lidar_buildings_refined)
+    : 0;
+  const lidarTreesCount = Number.isFinite(Number(job.lidar_trees_count))
+    ? Number(job.lidar_trees_count)
+    : 0;
 
   return (
     <article
@@ -109,6 +122,11 @@ export default function JobStatusCard({ job }) {
 
       {isCompleted && (
         <div className="job-card__results">
+          <div className="csp-badge" aria-label="Compatibilidad Custom Shaders Patch">
+            <span className="csp-badge__dot" aria-hidden="true" />
+            <strong>CSP listo (GrassFX + Detail)</strong>
+          </div>
+
           <div className="stats-grid">
             <div className="stat-box">
               <span className="stat-box__label">Longitud real</span>
@@ -184,6 +202,10 @@ export default function JobStatusCard({ job }) {
                 {orthoLabel}
               </strong>
             </div>
+            <div className="stat-box stat-box--full">
+              <span className="stat-box__label">Carriles máx.</span>
+              <strong className="stat-box__value text-info">{maxLanes}</strong>
+            </div>
           </div>
 
           {hasScenery && (
@@ -200,6 +222,28 @@ export default function JobStatusCard({ job }) {
                 <span className="scenery-chip">
                   <strong>{treeCount.toLocaleString("es-ES")}</strong>
                   <span>{treeCount === 1 ? "árbol" : "árboles"}</span>
+                </span>
+              </div>
+            </div>
+          )}
+
+          {lidarUsed && (
+            <div className="lidar-applied" aria-label="LiDAR PNOA aplicado">
+              <span className="lidar-applied__label">LiDAR PNOA aplicado</span>
+              <div className="lidar-applied__counts">
+                <span className="lidar-applied__chip">
+                  <strong>{lidarBuildingsRefined.toLocaleString("es-ES")}</strong>
+                  <span>
+                    {lidarBuildingsRefined === 1
+                      ? "edificio refinado"
+                      : "edificios refinados"}
+                  </span>
+                </span>
+                <span className="lidar-applied__chip">
+                  <strong>{lidarTreesCount.toLocaleString("es-ES")}</strong>
+                  <span>
+                    {lidarTreesCount === 1 ? "árbol LiDAR" : "árboles LiDAR"}
+                  </span>
                 </span>
               </div>
             </div>

@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef } from "react";
 import { API_BASE_URL } from "../api.js";
 import { formatDistance, getRoutingSourceMeta } from "../utils/geo.js";
 import JobStatusCard from "./JobStatusCard.jsx";
@@ -49,6 +49,12 @@ function HealthIndicator({ health, onRetry }) {
   );
 }
 
+function formatCount(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return "0";
+  return Math.round(num).toLocaleString("es-ES");
+}
+
 export default function ControlPanel({
   trackName,
   onTrackNameChange,
@@ -64,6 +70,11 @@ export default function ControlPanel({
   onIncludeOrthoChange,
   includeScenery,
   onIncludeSceneryChange,
+  lidarInfo = null,
+  isUploadingLidar = false,
+  lidarError = "",
+  onUploadLidar,
+  onClearLidar,
   routePreview,
   isRouting,
   routingHint,
@@ -79,6 +90,7 @@ export default function ControlPanel({
   job,
   onSubmit,
 }) {
+  const lidarInputRef = useRef(null);
   const smoothingFactor = (elevationSmoothingPct / 100).toFixed(2);
   const routingSource = snapToRoad ? routePreview?.routing_source : "direct";
   const routingMeta = getRoutingSourceMeta(routingSource, isRouting);
@@ -89,6 +101,15 @@ export default function ControlPanel({
     pointsCount >= 2 &&
     Boolean(routePreview?.snapped) &&
     routePreview?.routing_source !== "direct";
+  const lidarClasses = lidarInfo?.classes || {};
+
+  const handleLidarFileChange = (event) => {
+    const file = event.target.files?.[0];
+    if (file) {
+      onUploadLidar?.(file);
+    }
+    event.target.value = "";
+  };
 
   const handleFormSubmit = (event) => {
     event.preventDefault();
@@ -276,6 +297,121 @@ export default function ControlPanel({
           </label>
         </div>
 
+        <section
+          className={`lidar-card ${lidarInfo ? "lidar-card--loaded" : ""}`}
+          aria-label="Nube de puntos PNOA-LiDAR"
+        >
+          <div className="lidar-card__header">
+            <strong className="lidar-card__title">
+              Nube de puntos PNOA-LiDAR (.laz / .las)
+            </strong>
+            <span
+              className={`lidar-card__badge ${
+                lidarInfo ? "lidar-card__badge--ok" : ""
+              }`}
+            >
+              {lidarInfo ? "Cargado" : "Opcional"}
+            </span>
+          </div>
+
+          <p className="lidar-card__hint">
+            Opcional: descarga la tesela .laz del Centro de Descargas del CNIG
+            para alturas de edificios, relieve y árboles reales.
+          </p>
+
+          <input
+            ref={lidarInputRef}
+            id="lidar-file-input"
+            type="file"
+            accept=".las,.laz"
+            className="lidar-card__input"
+            onChange={handleLidarFileChange}
+            disabled={isBusy || isUploadingLidar}
+          />
+
+          {!lidarInfo ? (
+            <button
+              type="button"
+              className="lidar-upload-btn"
+              onClick={() => lidarInputRef.current?.click()}
+              disabled={isBusy || isUploadingLidar}
+            >
+              {isUploadingLidar ? (
+                <>
+                  <span className="spinner spinner--xs" aria-hidden="true" />
+                  Subiendo y analizando nube LiDAR...
+                </>
+              ) : (
+                <>
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="17 8 12 3 7 8" />
+                    <line x1="12" y1="3" x2="12" y2="15" />
+                  </svg>
+                  Seleccionar archivo .laz / .las
+                </>
+              )}
+            </button>
+          ) : (
+            <div className="lidar-summary">
+              <div className="lidar-summary__top">
+                <code className="lidar-summary__file" title={lidarInfo.filename}>
+                  {lidarInfo.filename}
+                </code>
+                <button
+                  type="button"
+                  className="lidar-remove-btn"
+                  onClick={onClearLidar}
+                  disabled={isBusy || isUploadingLidar}
+                >
+                  Quitar LiDAR
+                </button>
+              </div>
+
+              <div className="lidar-summary__meta">
+                <span className="lidar-summary__points tabular">
+                  <strong>{formatCount(lidarInfo.point_count)}</strong> puntos
+                </span>
+                {lidarInfo.has_rgb && (
+                  <span className="lidar-summary__rgb">RGB</span>
+                )}
+              </div>
+
+              {lidarInfo.detected_crs && (
+                <p className="lidar-summary__crs">{lidarInfo.detected_crs}</p>
+              )}
+
+              <div className="lidar-classes" aria-label="Clases de puntos LiDAR">
+                <span className="lidar-class-chip lidar-class-chip--ground tabular">
+                  Suelo <strong>{formatCount(lidarClasses.ground)}</strong>
+                </span>
+                <span className="lidar-class-chip lidar-class-chip--building tabular">
+                  Edif. <strong>{formatCount(lidarClasses.building)}</strong>
+                </span>
+                <span className="lidar-class-chip lidar-class-chip--vegetation tabular">
+                  Veg. <strong>{formatCount(lidarClasses.vegetation)}</strong>
+                </span>
+              </div>
+            </div>
+          )}
+
+          {lidarError && (
+            <p className="lidar-error" role="alert">
+              {lidarError}
+            </p>
+          )}
+        </section>
+
         <div className="route-summary-card">
           <div className="route-summary">
             <div>
@@ -338,12 +474,17 @@ export default function ControlPanel({
         <button
           type="submit"
           className="submit-btn"
-          disabled={!canSubmit || isBusy}
+          disabled={!canSubmit || isBusy || isUploadingLidar}
         >
           {isBusy ? (
             <>
               <span className="spinner spinner--light" aria-hidden="true" />
               Generando tramo...
+            </>
+          ) : isUploadingLidar ? (
+            <>
+              <span className="spinner spinner--light" aria-hidden="true" />
+              Procesando LiDAR...
             </>
           ) : (
             "Generar tramo para Assetto Corsa"
