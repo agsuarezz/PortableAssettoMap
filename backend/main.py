@@ -102,6 +102,10 @@ def _build_status_response(record: dict[str, Any]) -> JobStatusResponse:
         blender_exported=bool(record.get("blender_exported", False)),
         kn5_exported=bool(record.get("kn5_exported", False)),
         roundabout_count=int(record.get("roundabout_count", 0)),
+        elevation_source=record.get("elevation_source"),
+        ortho_source=record.get("ortho_source"),
+        building_count=int(record.get("building_count", 0)),
+        tree_count=int(record.get("tree_count", 0)),
         error=record.get("error"),
         download_url=record.get("download_url"),
     )
@@ -156,15 +160,23 @@ def _run_generation_job(
             snap_to_road=payload.snap_to_road,
             routed_points=routed_dicts,
             roundabouts=roundabout_dicts,
+            include_scenery=payload.include_scenery,
+            include_ortho=payload.include_ortho,
+            output_dir=job_dir,
         )
         save_track_spec(spec, spec_path)
+        stats = spec.get("stats") or {}
         _update_job(
             job_id,
             slug=spec["slug"],
-            track_length_m=spec["stats"]["length_m"],
-            elevation_gain_m=spec["stats"]["elevation_gain_m"],
+            track_length_m=stats["length_m"],
+            elevation_gain_m=stats["elevation_gain_m"],
             used_fallback=bool(spec["used_fallback"]),
             roundabout_count=len(spec.get("roundabouts", [])),
+            elevation_source=spec.get("elevation_source"),
+            ortho_source=spec.get("ortho_source"),
+            building_count=int(stats.get("building_count", 0)),
+            tree_count=int(stats.get("tree_count", 0)),
         )
         slug = spec["slug"]
         zip_path = job_dir / f"{slug}.zip"
@@ -309,6 +321,10 @@ def generate_track(payload: GenerateRequest) -> JobStatusResponse:
         "blender_exported": False,
         "kn5_exported": False,
         "roundabout_count": 0,
+        "elevation_source": None,
+        "ortho_source": None,
+        "building_count": 0,
+        "tree_count": 0,
         "error": None,
         "download_url": None,
         "zip_path": None,

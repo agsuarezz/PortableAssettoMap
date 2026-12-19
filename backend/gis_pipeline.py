@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import re
@@ -11,7 +12,28 @@ from typing import Any, Sequence
 
 import numpy as np
 import requests
-from scipy.interpolate import CubicSpline, PchipInterpolator, make_smoothing_spline
+from PIL import Image
+from scipy.interpolate import (
+    CubicSpline,
+    PchipInterpolator,
+    RegularGridInterpolator,
+    make_smoothing_spline,
+)
+
+try:
+    from backend.scenery_pipeline import (
+        build_terrain_grid,
+        fetch_osm_scenery,
+        fetch_terrain_orthoimage,
+        make_terrain_grid_sampler,
+    )
+except ImportError:
+    from scenery_pipeline import (
+        build_terrain_grid,
+        fetch_osm_scenery,
+        fetch_terrain_orthoimage,
+        make_terrain_grid_sampler,
+    )
 
 EARTH_RADIUS_M = 6_371_000.0
 DEFAULT_SPACING_M = 5.0
@@ -22,10 +44,15 @@ ELEVATION_BATCH_SIZE = 100
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 OSRM_ROUTE_URL = "https://router.project-osrm.org/route/v1/driving"
+IGN_MDT05_WCS_URL = "https://servicios.idee.es/wcs-inspire/mdt"
+IGN_MDT05_COVERAGE_ID = "Elevacion4258_5"
+IGN_MDT05_MAX_TILE_DEG = 0.035
+EUDEM25M_URL = "https://api.opentopodata.org/v1/eudem25m"
 OPEN_METEO_ELEVATION_URL = "https://api.open-meteo.com/v1/elevation"
 OPEN_ELEVATION_URL = "https://api.open-elevation.com/api/v1/lookup"
 HTTP_USER_AGENT = "PortableAssettoMap/1.0 (local-desktop-track-generator)"
 
+DEM_QUERY_SPACING_M = 22.0
 OSRM_TIMEOUT_S = 8.0
 OVERPASS_ROUNDABOUT_TIMEOUT_S = 6.0
 MAX_ROUNDABOUT_BBOX_DEG = 0.35
@@ -35,7 +62,9 @@ DEFAULT_ROUNDABOUT_RADIUS_M = 14.0
 ROUNDABOUT_RING_POINTS = 36
 ROUNDABOUT_DEDUP_DIST_M = 12.0
 ROUNDABOUT_ROAD_WIDTH_MIN_M = 7.5
-ROUNDABOUT_BLEND_MARGIN_M = 28.0
+ROUNDABOUT_BLEND_MARGIN_M = 45.0
+ROUNDABOUT_MAX_RAMP_GRADE = 0.032
+ROUNDABOUT_MAX_BLEND_M = 220.0
 OSRM_ROUNDABOUT_MANEUVER_TYPES = ("roundabout", "rotary", "roundabout turn")
 
 # Deterministic winding mountain touge (~2.1 km ascent, Sierra de Guadarrama area).
@@ -246,6 +275,242 @@ def fetch_osm_road_geometry(
         return fallback
 
 
+def is_in_spain_or_canaries(lat: float, lon: float) -> bool:
+    """Return True if (lat, lon) lies in Spain (Peninsula/Balearics) or Canary Islands."""
+    peninsula_balearics = 35.0 <= lat <= 44.0 and -10.0 <= lon <= 5.0
+    canaries = 27.4 <= lat <= 29.6 and -18.5 <= lon <= -13.2
+    return peninsula_balearics or canaries
+
+
+class IGNMDT05Sampler:
+    """Lightweight bilinear elevation sampler over an IGN MDT05 5m LiDAR grid."""
+
+    def __init__(
+        self,
+        lats: np.ndarray,
+        lons: np.ndarray,
+        elev_array: np.ndarray,
+    ) -> None:
+        self.lats = np.asarray(lats, dtype=float)
+        self.lons = np.asarray(lons, dtype=float)
+        self.elev_array = np.asarray(elev_array, dtype=float)
+        self.bounds = (
+            float(self.lats[0]),
+            float(self.lats[-1]),
+            float(self.lons[0]),
+            float(self.lons[-1]),
+        )
+        self._interpolator = RegularGridInterpolator(
+            (self.lats, self.lons),
+            self.elev_array,
+            method="linear",
+            bounds_error=False,
+            fill_value=None,
+        )
+
+    def __call__(self, lats: Any, lons: Any) -> Any:
+        """Sample orthometric elevation (m) for scalar or array-like (lat, lon)."""
+        is_scalar = np.ndim(lats) == 0 and np.ndim(lons) == 0
+        lat_arr = np.asarray(lats, dtype=float)
+        lon_arr = np.asarray(lons, dtype=float)
+        shape = lat_arr.shape
+        pts = np.column_stack([lat_arr.ravel(), lon_arr.ravel()])
+        vals = np.asarray(self._interpolator(pts), dtype=float)
+        if is_scalar:
+            return float(vals[0])
+        return vals.reshape(shape)
+
+    def sample_points(self, latlon_points: Sequence[tuple[float, float]]) -> list[float]:
+        """Sample elevations for a sequence of (lat, lon) pairs, raising on non-finite values."""
+        if not latlon_points:
+            return []
+        lats = np.asarray([p[0] for p in latlon_points], dtype=float)
+        lons = np.asarray([p[1] for p in latlon_points], dtype=float)
+        vals = np.asarray(self(lats, lons), dtype=float)
+        if not np.all(np.isfinite(vals)):
+            raise ValueError("Valores no finitos devueltos por IGN MDT05.")
+        return vals.tolist()
+
+
+def _fill_grid_nans(arr: np.ndarray) -> np.ndarray | None:
+    """Replace NaN cells in a 2D elevation raster by nearest valid value."""
+    finite_mask = np.isfinite(arr)
+    if not np.any(finite_mask):
+        return None
+    if np.all(finite_mask):
+        return arr
+
+    try:
+        from scipy.ndimage import distance_transform_edt
+
+        _, indices = distance_transform_edt(~finite_mask, return_indices=True)
+        return arr[tuple(indices)]
+    except Exception:
+        mean_val = float(np.mean(arr[finite_mask]))
+        return np.where(finite_mask, arr, mean_val)
+
+
+def _fetch_ign_mdt05_tile(
+    south: float, north: float, west: float, east: float, timeout: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fetch and parse a single uncompressed int16 GeoTIFF tile from IGN MDT05 WCS."""
+    url = (
+        f"{IGN_MDT05_WCS_URL}?SERVICE=WCS&VERSION=2.0.1&REQUEST=GetCoverage"
+        f"&COVERAGEID={IGN_MDT05_COVERAGE_ID}"
+        f"&SUBSET=Lat({south:.6f},{north:.6f})"
+        f"&SUBSET=Long({west:.6f},{east:.6f})"
+        "&FORMAT=image/tiff"
+    )
+    resp = requests.get(
+        url, headers={"User-Agent": HTTP_USER_AGENT}, timeout=timeout
+    )
+    resp.raise_for_status()
+    if not resp.content:
+        return None
+
+    with Image.open(io.BytesIO(resp.content)) as im:
+        tags = getattr(im, "tag_v2", None)
+        if tags is None:
+            return None
+        tie = tags.get(33922)
+        scale = tags.get(33550)
+        if not tie or len(tie) < 5 or not scale or len(scale) < 2:
+            return None
+
+        lon0 = float(tie[3])
+        lat0 = float(tie[4])
+        sx = abs(float(scale[0]))
+        sy = abs(float(scale[1]))
+        if sx <= 0.0 or sy <= 0.0:
+            return None
+
+        arr = np.array(im, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 2:
+            return None
+
+        # Handle Pillow signed int16 GeoTIFF quirk (SampleFormat=2, BitsPerSample=16).
+        sample_fmt = tags.get(339)
+        is_signed_16 = (
+            sample_fmt == 2
+            or (isinstance(sample_fmt, (tuple, list)) and len(sample_fmt) > 0 and sample_fmt[0] == 2)
+        )
+        if is_signed_16 and np.nanmax(arr) > 32767.0:
+            arr = arr.astype(np.uint16).view(np.int16).astype(np.float64)
+
+    arr[(arr < -500.0) | (arr > 9000.0) | (~np.isfinite(arr))] = np.nan
+    filled = _fill_grid_nans(arr)
+    if filled is None:
+        return None
+
+    h, w = filled.shape
+    lons = lon0 + np.arange(w, dtype=float) * sx
+    lats_desc = lat0 - np.arange(h, dtype=float) * sy
+    # Reverse rows so latitude vector is strictly ascending for RegularGridInterpolator.
+    lats_asc = lats_desc[::-1]
+    elev_asc = filled[::-1, :]
+    return lats_asc, lons, elev_asc
+
+
+def fetch_ign_mdt05_grid(
+    south: float,
+    north: float,
+    west: float,
+    east: float,
+    timeout: float = 10.0,
+) -> IGNMDT05Sampler | None:
+    """Fetch IGN MDT05 5m LiDAR elevation grid covering [south, north] x [west, east].
+
+    Automatically splits spans larger than ``0.035 deg`` into tiles and stitches them.
+    Returns ``None`` cleanly on any network, format, or parsing error.
+    """
+    try:
+        s = float(south)
+        n = float(north)
+        w = float(west)
+        e = float(east)
+        if not (s < n and w < e):
+            return None
+
+        lat_span = n - s
+        lon_span = e - w
+        if lat_span <= IGN_MDT05_MAX_TILE_DEG and lon_span <= IGN_MDT05_MAX_TILE_DEG:
+            tile = _fetch_ign_mdt05_tile(s, n, w, e, timeout=timeout)
+            if tile is None:
+                return None
+            return IGNMDT05Sampler(*tile)
+
+        # Tile into sub-chunks <= 0.035 deg and stitch onto a common regular grid.
+        n_lat = max(1, int(math.ceil(lat_span / IGN_MDT05_MAX_TILE_DEG)))
+        n_lon = max(1, int(math.ceil(lon_span / IGN_MDT05_MAX_TILE_DEG)))
+        if n_lat * n_lon > 16:
+            return None
+
+        lat_edges = np.linspace(s, n, n_lat + 1)
+        lon_edges = np.linspace(w, e, n_lon + 1)
+        overlap = 0.0005
+        tile_samplers: list[IGNMDT05Sampler] = []
+        for i in range(n_lat):
+            for j in range(n_lon):
+                ts = max(-90.0, float(lat_edges[i]) - overlap)
+                tn = min(90.0, float(lat_edges[i + 1]) + overlap)
+                tw = max(-180.0, float(lon_edges[j]) - overlap)
+                te = min(180.0, float(lon_edges[j + 1]) + overlap)
+                tile = _fetch_ign_mdt05_tile(ts, tn, tw, te, timeout=timeout)
+                if tile is None:
+                    return None
+                tile_samplers.append(IGNMDT05Sampler(*tile))
+
+        # Build stitched uniform grid matching native ~5-10 m resolution (capped for memory).
+        out_rows = min(512, max(32, int(round(lat_span / 0.00009)) + 1))
+        out_cols = min(512, max(32, int(round(lon_span / 0.00009)) + 1))
+        out_lats = np.linspace(s, n, out_rows)
+        out_lons = np.linspace(w, e, out_cols)
+        glon, glat = np.meshgrid(out_lons, out_lats)
+        stitched = np.full((out_rows, out_cols), np.nan, dtype=float)
+        for tsamp in tile_samplers:
+            bs, bn, bw, be = tsamp.bounds
+            mask = (glat >= bs) & (glat <= bn) & (glon >= bw) & (glon <= be)
+            if np.any(mask):
+                stitched[mask] = tsamp(glat[mask], glon[mask])
+
+        filled = _fill_grid_nans(stitched)
+        if filled is None:
+            return None
+        return IGNMDT05Sampler(out_lats, out_lons, filled)
+    except Exception:
+        return None
+
+
+def _fetch_eudem25m_elevations(
+    points: Sequence[tuple[float, float]], timeout: float = 8.0
+) -> list[float]:
+    """Fetch elevations in batches of 100 from OpenTopoData EU-DEM 25m."""
+    elevations: list[float] = []
+    for start in range(0, len(points), ELEVATION_BATCH_SIZE):
+        batch = points[start : start + ELEVATION_BATCH_SIZE]
+        locations = "|".join(f"{lat:.6f},{lon:.6f}" for lat, lon in batch)
+        response = requests.get(
+            EUDEM25M_URL,
+            params={"locations": locations},
+            headers={"User-Agent": HTTP_USER_AGENT},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        data = response.json()
+        results = data.get("results")
+        if not isinstance(results, list) or len(results) != len(batch):
+            raise ValueError("Respuesta de EU-DEM 25m incompleta o inválida.")
+        for entry in results:
+            raw_elev = entry.get("elevation") if isinstance(entry, dict) else None
+            if raw_elev is None:
+                raise ValueError("Elevación nula recibida de EU-DEM 25m.")
+            fval = float(raw_elev)
+            if not math.isfinite(fval):
+                raise ValueError("Valor de elevación no finito recibido de EU-DEM 25m.")
+            elevations.append(fval)
+    return elevations
+
+
 def _fetch_open_meteo_elevations(
     points: Sequence[tuple[float, float]], timeout: float
 ) -> list[float]:
@@ -310,38 +575,96 @@ def _fetch_open_elevation_elevations(
     return elevations
 
 
+def fetch_elevations_detailed(
+    latlon_points: Sequence[Any],
+    offline_demo: bool = False,
+    timeout: float = 8.0,
+    mdt_sampler: Any = None,
+) -> tuple[list[float], bool, str]:
+    """Retrieve elevation profile in meters plus ``(used_fallback, elevation_source)``.
+
+    Source cascade (when ``offline_demo=False``):
+    1. ``ign_mdt05`` (provided ``mdt_sampler`` or auto-fetched inside Spain/Canaries)
+    2. ``eudem25m`` (OpenTopoData EU-DEM 25m)
+    3. ``open_meteo``
+    4. ``open_elevation``
+    5. ``fallback`` (deterministic curve with ``used_fallback=True``)
+    """
+    parsed = [_extract_lat_lon(p) for p in latlon_points]
+    if not parsed:
+        return [], False, "offline_demo" if offline_demo else "fallback"
+
+    distances = _cumulative_distances_latlon(parsed)
+    if offline_demo:
+        return _deterministic_mountain_elevation(distances).tolist(), False, "offline_demo"
+
+    # 1. IGN MDT05 5m LiDAR (Spain & Canary Islands).
+    try:
+        sampler = mdt_sampler
+        if sampler is None:
+            lats = [p[0] for p in parsed]
+            lons = [p[1] for p in parsed]
+            center_lat = 0.5 * (min(lats) + max(lats))
+            center_lon = 0.5 * (min(lons) + max(lons))
+            if is_in_spain_or_canaries(center_lat, center_lon):
+                pad = 0.002
+                sampler = fetch_ign_mdt05_grid(
+                    south=max(-90.0, min(lats) - pad),
+                    north=min(90.0, max(lats) + pad),
+                    west=max(-180.0, min(lons) - pad),
+                    east=min(180.0, max(lons) + pad),
+                    timeout=max(timeout, 10.0),
+                )
+        if sampler is not None:
+            if hasattr(sampler, "sample_points"):
+                vals = sampler.sample_points(parsed)
+            else:
+                vals = [float(sampler(lat, lon)) for lat, lon in parsed]
+            if len(vals) == len(parsed) and all(math.isfinite(float(v)) for v in vals):
+                return [float(v) for v in vals], False, "ign_mdt05"
+    except Exception:
+        pass
+
+    # 2. OpenTopoData EU-DEM 25m.
+    try:
+        return _fetch_eudem25m_elevations(parsed, timeout=timeout), False, "eudem25m"
+    except Exception:
+        pass
+
+    # 3. Open-Meteo.
+    try:
+        return _fetch_open_meteo_elevations(parsed, timeout=timeout), False, "open_meteo"
+    except Exception:
+        pass
+
+    # 4. Open-Elevation.
+    try:
+        return _fetch_open_elevation_elevations(parsed, timeout=timeout), False, "open_elevation"
+    except Exception:
+        pass
+
+    # 5. Deterministic fallback.
+    return _deterministic_mountain_elevation(distances).tolist(), True, "fallback"
+
+
 def fetch_elevations(
     latlon_points: Sequence[Any],
     offline_demo: bool = False,
     timeout: float = DEFAULT_HTTP_TIMEOUT_S,
 ) -> tuple[list[float], bool]:
-    """Retrieve elevation profile in meters for ``latlon_points``.
+    """Retrieve elevation profile in meters for ``latlon_points`` (backward-compatible).
 
-    Returns ``(elevations, used_fallback)``.
-    - When ``offline_demo=True``, performs zero network calls and returns a
-      deterministic mountain ascent curve with ``used_fallback=False``.
-    - Otherwise tries Open-Meteo, then Open-Elevation, and falls back to the
-      deterministic curve with ``used_fallback=True`` on any failure.
+    Delegates to :func:`fetch_elevations_detailed` and returns ``(elevations, used_fallback)``.
     """
-    parsed = [_extract_lat_lon(p) for p in latlon_points]
-    if not parsed:
-        return [], False
+    elevations, used_fallback, _ = fetch_elevations_detailed(
+        latlon_points=latlon_points,
+        offline_demo=offline_demo,
+        timeout=timeout,
+    )
+    return elevations, used_fallback
 
-    distances = _cumulative_distances_latlon(parsed)
-    if offline_demo:
-        return _deterministic_mountain_elevation(distances).tolist(), False
 
-    try:
-        return _fetch_open_meteo_elevations(parsed, timeout=timeout), False
-    except Exception:
-        pass
-
-    try:
-        return _fetch_open_elevation_elevations(parsed, timeout=timeout), False
-    except Exception:
-        pass
-
-    return _deterministic_mountain_elevation(distances).tolist(), True
+_DEFAULT_FETCH_ELEVATIONS = fetch_elevations
 
 
 def _deduplicate_xy_z(
@@ -436,6 +759,102 @@ def _finite_or_zero(value: float) -> float:
     return fval if math.isfinite(fval) else 0.0
 
 
+def _resample_polyline_equal_chord(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    s_orig: np.ndarray,
+    target_spacing_m: float,
+    min_points: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Resample polyline onto equal-chord 2D stations strictly on the polyline.
+
+    Eliminates both curve overshoot and collapsed corner steps around tight
+    roundabouts. Returns ``(x_new, y_new, s_on_orig)`` where ``s_on_orig`` maps
+    each station back linearly onto the original arc-length parameter.
+    """
+    total_len = float(s_orig[-1])
+    n_pts = max(int(min_points), int(round(total_len / target_spacing_m)) + 1)
+    n_segs = len(xs) - 1
+    end_x, end_y = float(xs[-1]), float(ys[-1])
+
+    def _walk(step: float) -> tuple[list[float], list[float], list[float], bool]:
+        out_x = [float(xs[0])]
+        out_y = [float(ys[0])]
+        out_s = [0.0]
+        seg = 0
+        seg_x, seg_y = float(xs[0]), float(ys[0])
+        seg_s = 0.0
+        step_sq = step * step
+        for _ in range(n_pts - 1):
+            px, py = out_x[-1], out_y[-1]
+            found = False
+            while seg < n_segs:
+                ex, ey = float(xs[seg + 1]), float(ys[seg + 1])
+                dx_end, dy_end = ex - px, ey - py
+                if (dx_end * dx_end + dy_end * dy_end) >= step_sq - 1e-12:
+                    vx, vy = ex - seg_x, ey - seg_y
+                    fx, fy = seg_x - px, seg_y - py
+                    a = vx * vx + vy * vy
+                    if a <= 1e-12:
+                        seg += 1
+                        if seg < n_segs:
+                            seg_x, seg_y = float(xs[seg]), float(ys[seg])
+                            seg_s = float(s_orig[seg])
+                        continue
+                    b = 2.0 * (fx * vx + fy * vy)
+                    c = fx * fx + fy * fy - step_sq
+                    disc = max(0.0, b * b - 4.0 * a * c)
+                    t = (-b + math.sqrt(disc)) / (2.0 * a)
+                    t = max(0.0, min(1.0, t))
+                    nx = seg_x + t * vx
+                    ny = seg_y + t * vy
+                    ns = seg_s + t * (float(s_orig[seg + 1]) - seg_s)
+                    out_x.append(nx)
+                    out_y.append(ny)
+                    out_s.append(ns)
+                    seg_x, seg_y, seg_s = nx, ny, ns
+                    found = True
+                    break
+                seg += 1
+                if seg < n_segs:
+                    seg_x, seg_y = float(xs[seg]), float(ys[seg])
+                    seg_s = float(s_orig[seg])
+            if not found:
+                return out_x, out_y, out_s, False
+        return out_x, out_y, out_s, True
+
+    nominal = total_len / float(n_pts - 1)
+    lo = 0.25 * nominal
+    hi = 1.05 * nominal
+    for _ in range(32):
+        mid = 0.5 * (lo + hi)
+        _, _, _, reached = _walk(mid)
+        if reached:
+            lo = mid
+        else:
+            hi = mid
+
+    ox, oy, os_vals, reached = _walk(lo)
+    if reached and len(ox) == n_pts:
+        final_gap = math.hypot(end_x - ox[-1], end_y - oy[-1])
+        if final_gap <= 0.15 * lo:
+            ox[-1] = end_x
+            oy[-1] = end_y
+            os_vals[-1] = total_len
+            return (
+                np.asarray(ox, dtype=float),
+                np.asarray(oy, dtype=float),
+                np.asarray(os_vals, dtype=float),
+            )
+
+    s_new = np.linspace(0.0, total_len, n_pts)
+    return (
+        np.asarray(np.interp(s_new, s_orig, xs), dtype=float),
+        np.asarray(np.interp(s_new, s_orig, ys), dtype=float),
+        s_new,
+    )
+
+
 def smooth_and_resample_track(
     xy_points: Sequence[tuple[float, float]],
     raw_elevations: Sequence[float],
@@ -444,6 +863,13 @@ def smooth_and_resample_track(
     elevation_smoothing: float = 0.5,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Uniformly resample XY geometry and smooth the longitudinal elevation profile.
+
+    - Dense road polylines (``len >= 8``) use piecewise-linear true 2D arc-length
+      interpolation to eliminate curve overshoot and collapsed roundabout steps.
+    - Sparse freehand lines (``4 <= len < 8``) use shape-preserving PCHIP
+      reparameterized by exact arc length.
+    - Elevations are ALWAYS linearly interpolated before smoothing spline filtering
+      (never raw ``CubicSpline`` on irregular road vertices).
 
     Returns ``(x_new, y_new, z_smooth, dist, heading, grade)``.
     """
@@ -455,38 +881,45 @@ def smooth_and_resample_track(
     if total_length <= 0.0:
         raise ValueError("La longitud total del trazado debe ser mayor que 0 m.")
 
-    n_rough = max(int(min_points), int(round(total_length / spacing_m)) + 1)
-    # Oversample the parametric curve first, then re-parameterize by true 2D arc length
-    # so consecutive resampled stations maintain uniform spacing even around hairpins.
-    n_dense = max(n_rough * 8, 250)
-    t_dense = np.linspace(0.0, total_length, n_dense)
+    if 4 <= len(xs) < 8:
+        n_rough = max(int(min_points), int(round(total_length / spacing_m)) + 1)
+        n_dense = max(n_rough * 8, 250)
+        t_dense = np.linspace(0.0, total_length, n_dense)
+        x_dense = _interpolate_1d(s_orig, xs, t_dense, shape_preserving=True)
+        y_dense = _interpolate_1d(s_orig, ys, t_dense, shape_preserving=True)
+        dense_steps = np.hypot(np.diff(x_dense), np.diff(y_dense))
+        s_dense = np.concatenate(([0.0], np.cumsum(dense_steps)))
+        total_arc_length = float(s_dense[-1])
+        if total_arc_length <= 0.0:
+            raise ValueError("La longitud total del trazado debe ser mayor que 0 m.")
+        n_samples = max(int(min_points), int(round(total_arc_length / spacing_m)) + 1)
+        s_new = np.linspace(0.0, total_arc_length, n_samples)
+        x_new = np.asarray(np.interp(s_new, s_dense, x_dense), dtype=float)
+        y_new = np.asarray(np.interp(s_new, s_dense, y_dense), dtype=float)
+        # Map true arc-length back linearly to original elevation stations.
+        z_interp = np.asarray(np.interp(s_new, s_orig * (total_arc_length / total_length), zs), dtype=float)
+    else:
+        # Dense road polyline (or < 4 pts): exact equal-chord resampling on polyline.
+        x_new, y_new, s_new = _resample_polyline_equal_chord(
+            xs=xs,
+            ys=ys,
+            s_orig=s_orig,
+            target_spacing_m=spacing_m,
+            min_points=min_points,
+        )
+        z_interp = np.asarray(np.interp(s_new, s_orig, zs), dtype=float)
 
-    x_dense = _interpolate_1d(s_orig, xs, t_dense, shape_preserving=True)
-    y_dense = _interpolate_1d(s_orig, ys, t_dense, shape_preserving=True)
-    z_dense = _interpolate_1d(s_orig, zs, t_dense, shape_preserving=False)
-
-    dense_steps = np.hypot(np.diff(x_dense), np.diff(y_dense))
-    s_dense = np.concatenate(([0.0], np.cumsum(dense_steps)))
-    total_arc_length = float(s_dense[-1])
-
-    if total_arc_length <= 0.0:
-        raise ValueError("La longitud total del trazado debe ser mayor que 0 m.")
-
-    n_samples = max(int(min_points), int(round(total_arc_length / spacing_m)) + 1)
-    s_new = np.linspace(0.0, total_arc_length, n_samples)
-
-    x_new = np.asarray(np.interp(s_new, s_dense, x_dense), dtype=float)
-    y_new = np.asarray(np.interp(s_new, s_dense, y_dense), dtype=float)
-    z_interp = np.asarray(np.interp(s_new, s_dense, z_dense), dtype=float)
     z_smooth = _smooth_elevation_profile(s_new, z_interp, elevation_smoothing)
 
     # Guarantee exact origin anchor at (0, 0).
     x_new[0] = 0.0
     y_new[0] = 0.0
 
-    # Cumulative 2D arc length after resampling.
-    dist_steps = np.hypot(np.diff(x_new), np.diff(y_new))
-    dist = np.concatenate(([0.0], np.cumsum(dist_steps)))
+    # Cumulative 3D arc length after resampling (horizontal steps remain ~uniform).
+    horiz_steps = np.hypot(np.diff(x_new), np.diff(y_new))
+    dz_steps = np.diff(z_smooth)
+    dist_steps_3d = np.hypot(horiz_steps, dz_steps)
+    dist = np.concatenate(([0.0], np.cumsum(dist_steps_3d)))
     dist[0] = 0.0
 
     dx = np.gradient(x_new)
@@ -1019,31 +1452,185 @@ def preview_route(
     }
 
 
+def _local_to_latlon_point(
+    x: float, y: float, origin_lat: float, origin_lon: float
+) -> tuple[float, float]:
+    """Convert a single local ENU point (x East, y North) back to WGS84 (lat, lon)."""
+    cos_lat0 = max(1e-6, math.cos(math.radians(origin_lat)))
+    lat = origin_lat + math.degrees(y / EARTH_RADIUS_M)
+    lon = origin_lon + math.degrees(x / (EARTH_RADIUS_M * cos_lat0))
+    return float(lat), float(lon)
+
+
+def _find_closest_roundabout_arc(
+    x_new: np.ndarray,
+    y_new: np.ndarray,
+    center_x: float,
+    center_y: float,
+    threshold_r: float,
+) -> tuple[int, int] | None:
+    """Find the closest contiguous centerline index range within ``threshold_r`` of center."""
+    dists_2d = np.hypot(x_new - center_x, y_new - center_y)
+    matching = np.flatnonzero(dists_2d <= threshold_r)
+    if matching.size == 0:
+        return None
+
+    # Split into contiguous index runs.
+    best_run: tuple[int, int] | None = None
+    best_min_d = float("inf")
+    run_start = int(matching[0])
+    run_end = run_start
+
+    for idx in matching[1:]:
+        idx_int = int(idx)
+        if idx_int == run_end + 1:
+            run_end = idx_int
+        else:
+            d_min = float(np.min(dists_2d[run_start : run_end + 1]))
+            if d_min < best_min_d:
+                best_min_d = d_min
+                best_run = (run_start, run_end)
+            run_start = idx_int
+            run_end = idx_int
+
+    d_min = float(np.min(dists_2d[run_start : run_end + 1]))
+    if d_min < best_min_d:
+        best_run = (run_start, run_end)
+    return best_run
+
+
 def _level_centerline_for_roundabout(
     x_new: np.ndarray,
     y_new: np.ndarray,
     z_abs: np.ndarray,
     center_x: float,
     center_y: float,
-    z_rb: float,
+    z_rb: float | None,
     outer_radius: float,
     blend_margin: float = ROUNDABOUT_BLEND_MARGIN_M,
-) -> np.ndarray:
-    """Smoothly level centerline elevations toward a roundabout elevation."""
+    dist: np.ndarray | None = None,
+) -> tuple[np.ndarray, float]:
+    """Level only the closest contiguous roundabout arc with arc-length cosine ramps.
+
+    Uses mean elevation of the contiguous arc when ``z_rb is None``, and computes a
+    dynamic station-distance blend length on both approach and exit sides so grades
+    remain gentle (~<= 5-6%) even on steep or noisy terrain.
+    """
     z_out = np.array(z_abs, dtype=float, copy=True)
+    if dist is not None and len(dist) == len(x_new):
+        s_arr = np.asarray(dist, dtype=float)
+    else:
+        steps = np.hypot(np.diff(x_new), np.diff(y_new))
+        s_arr = np.concatenate(([0.0], np.cumsum(steps)))
+
     flat_r = max(1.0, float(outer_radius))
-    fade_r = flat_r + max(8.0, float(blend_margin))
+    arc = _find_closest_roundabout_arc(x_new, y_new, center_x, center_y, flat_r + 4.0)
+    if arc is None:
+        nearest_idx = int(np.argmin(np.hypot(x_new - center_x, y_new - center_y)))
+        fallback_z = float(z_out[nearest_idx]) if z_rb is None else float(z_rb)
+        return z_out, fallback_z
 
-    dists = np.hypot(x_new - center_x, y_new - center_y)
-    inside = dists <= flat_r
-    z_out[inside] = z_rb
+    i_start, i_end = arc
+    z_level = (
+        float(np.mean(z_out[i_start : i_end + 1])) if z_rb is None else float(z_rb)
+    )
+    z_out[i_start : i_end + 1] = z_level
 
-    ring_mask = (dists > flat_r) & (dists < fade_r)
-    if np.any(ring_mask):
-        t = (dists[ring_mask] - flat_r) / (fade_r - flat_r)
-        weights = 0.5 * (1.0 + np.cos(np.pi * t))
-        z_out[ring_mask] = (1.0 - weights) * z_out[ring_mask] + weights * z_rb
-    return z_out
+    min_blend = max(45.0, float(blend_margin))
+    s_start = float(s_arr[i_start])
+    s_end = float(s_arr[i_end])
+
+    # Dynamic arc-length blend on approach side (before i_start).
+    # Use the worst-case elevation delta inside the probe window (and cosine pi/2 factor
+    # via ROUNDABOUT_MAX_RAMP_GRADE=0.032) so waves/ripples cannot hide behind a trough.
+    if i_start > 0 and s_start > s_arr[0]:
+        blend_left = min_blend
+        for _ in range(3):
+            probe_lo = max(float(s_arr[0]), s_start - blend_left)
+            win = (s_arr >= probe_lo) & (s_arr < s_start)
+            max_dz = (
+                float(np.max(np.abs(z_out[win] - z_level)))
+                if np.any(win)
+                else 0.0
+            )
+            needed = max(min_blend, max_dz / ROUNDABOUT_MAX_RAMP_GRADE)
+            new_blend = min(ROUNDABOUT_MAX_BLEND_M, needed)
+            if new_blend <= blend_left + 0.5:
+                break
+            blend_left = new_blend
+        left_mask = (s_arr < s_start) & (s_arr > s_start - blend_left)
+        if np.any(left_mask):
+            t = (s_start - s_arr[left_mask]) / blend_left
+            w = 0.5 * (1.0 + np.cos(np.pi * t))
+            z_out[left_mask] = (1.0 - w) * z_out[left_mask] + w * z_level
+
+    # Dynamic arc-length blend on exit side (after i_end).
+    if i_end < len(s_arr) - 1 and s_end < s_arr[-1]:
+        blend_right = min_blend
+        for _ in range(3):
+            probe_hi = min(float(s_arr[-1]), s_end + blend_right)
+            win = (s_arr > s_end) & (s_arr <= probe_hi)
+            max_dz = (
+                float(np.max(np.abs(z_out[win] - z_level)))
+                if np.any(win)
+                else 0.0
+            )
+            needed = max(min_blend, max_dz / ROUNDABOUT_MAX_RAMP_GRADE)
+            new_blend = min(ROUNDABOUT_MAX_BLEND_M, needed)
+            if new_blend <= blend_right + 0.5:
+                break
+            blend_right = new_blend
+        right_mask = (s_arr > s_end) & (s_arr < s_end + blend_right)
+        if np.any(right_mask):
+            t = (s_arr[right_mask] - s_end) / blend_right
+            w = 0.5 * (1.0 + np.cos(np.pi * t))
+            z_out[right_mask] = (1.0 - w) * z_out[right_mask] + w * z_level
+
+    return z_out, z_level
+
+
+def _sample_uniform_station_elevations(
+    x_new: np.ndarray,
+    y_new: np.ndarray,
+    origin_ll: dict[str, float],
+    offline_demo: bool,
+    mdt_sampler: Any,
+    query_spacing_m: float = DEM_QUERY_SPACING_M,
+) -> tuple[np.ndarray, bool, str]:
+    """Sample DEM elevations at uniform arc-length stations and linearly map onto x_new/y_new."""
+    steps = np.hypot(np.diff(x_new), np.diff(y_new))
+    s_new = np.concatenate(([0.0], np.cumsum(steps)))
+    total_len = float(s_new[-1])
+
+    if total_len <= query_spacing_m or len(x_new) <= 4:
+        q_idx = np.arange(len(x_new), dtype=int)
+    else:
+        n_q = max(3, int(round(total_len / query_spacing_m)) + 1)
+        s_q = np.linspace(0.0, total_len, n_q)
+        q_idx = np.unique(np.round(np.interp(s_q, s_new, np.arange(len(x_new)))).astype(int))
+        if q_idx[0] != 0:
+            q_idx = np.insert(q_idx, 0, 0)
+        if q_idx[-1] != len(x_new) - 1:
+            q_idx = np.append(q_idx, len(x_new) - 1)
+
+    query_latlon = [
+        _local_to_latlon_point(
+            float(x_new[i]), float(y_new[i]), origin_ll["lat"], origin_ll["lon"]
+        )
+        for i in q_idx
+    ]
+    if fetch_elevations is not _DEFAULT_FETCH_ELEVATIONS:
+        raw_vals, used_fallback = fetch_elevations(
+            query_latlon, offline_demo=offline_demo
+        )
+        elevation_source = "fallback" if used_fallback else "open_meteo"
+    else:
+        raw_vals, used_fallback, elevation_source = fetch_elevations_detailed(
+            query_latlon, offline_demo=offline_demo, mdt_sampler=mdt_sampler
+        )
+
+    z_stations = np.interp(s_new, s_new[q_idx], np.asarray(raw_vals, dtype=float))
+    return z_stations, used_fallback, elevation_source
 
 
 def build_track_spec(
@@ -1058,8 +1645,11 @@ def build_track_spec(
     snap_to_road: bool = True,
     routed_points: Sequence[Any] | None = None,
     roundabouts: Sequence[Any] | None = None,
+    include_scenery: bool = True,
+    include_ortho: bool = True,
+    output_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run the full GIS pipeline and produce a Contract B ``track_spec`` dictionary."""
+    """Run the full GIS pipeline and produce a Contract V3 ``track_spec`` dictionary."""
     clean_name = str(name or "").strip() or "Custom Track"
     slug = slugify_name(clean_name)
 
@@ -1110,18 +1700,61 @@ def build_track_spec(
             else []
         )
 
-    elevations, used_fallback = fetch_elevations(
-        latlon_points, offline_demo=offline_demo
-    )
     xy_points, origin_ll = project_latlon_to_local_meters(latlon_points)
 
-    x_new, y_new, z_abs, dist, heading, _ = smooth_and_resample_track(
+    # Resample XY geometry first so DEM sampling occurs at uniform arc-length stations.
+    x_new, y_new, _, _, heading, _ = smooth_and_resample_track(
         xy_points=xy_points,
-        raw_elevations=elevations,
+        raw_elevations=[0.0] * len(xy_points),
         spacing_m=spacing_m,
         min_points=MIN_RESAMPLED_POINTS,
-        elevation_smoothing=elevation_smoothing,
+        elevation_smoothing=0.0,
     )
+
+    # Fetch IGN MDT05 5m LiDAR grid once for Spain/Canaries corridor (shared by road & terrain_grid).
+    mdt_sampler: IGNMDT05Sampler | None = None
+    if (
+        not offline_demo
+        and fetch_elevations is _DEFAULT_FETCH_ELEVATIONS
+    ):
+        lats = [p[0] for p in latlon_points]
+        lons = [p[1] for p in latlon_points]
+        center_lat = 0.5 * (min(lats) + max(lats))
+        center_lon = 0.5 * (min(lons) + max(lons))
+        if is_in_spain_or_canaries(center_lat, center_lon):
+            pad = 0.0025
+            mdt_sampler = fetch_ign_mdt05_grid(
+                south=max(-90.0, min(lats) - pad),
+                north=min(90.0, max(lats) + pad),
+                west=max(-180.0, min(lons) - pad),
+                east=min(180.0, max(lons) + pad),
+                timeout=10.0,
+            )
+
+    if offline_demo:
+        z_raw_uniform, used_fallback, elevation_source = fetch_elevations_detailed(
+            [
+                _local_to_latlon_point(
+                    float(x_new[i]), float(y_new[i]), origin_ll["lat"], origin_ll["lon"]
+                )
+                for i in range(len(x_new))
+            ],
+            offline_demo=True,
+        )
+        z_interp = np.asarray(z_raw_uniform, dtype=float)
+    else:
+        z_interp, used_fallback, elevation_source = _sample_uniform_station_elevations(
+            x_new=x_new,
+            y_new=y_new,
+            origin_ll=origin_ll,
+            offline_demo=False,
+            mdt_sampler=mdt_sampler,
+            query_spacing_m=DEM_QUERY_SPACING_M,
+        )
+
+    horiz_steps = np.hypot(np.diff(x_new), np.diff(y_new))
+    s_horiz = np.concatenate(([0.0], np.cumsum(horiz_steps)))
+    z_abs = _smooth_elevation_profile(s_horiz, z_interp, elevation_smoothing)
 
     # Project roundabouts into local ENU meters and smoothly level entry/exit ramps.
     rb_road_width = max(float(road_width), ROUNDABOUT_ROAD_WIDTH_MIN_M)
@@ -1131,21 +1764,20 @@ def build_track_spec(
         cx, cy = _project_point_to_local(
             norm_rb["lat"], norm_rb["lon"], origin_ll["lat"], origin_ll["lon"]
         )
-        nearest_idx = int(np.argmin(np.hypot(x_new - cx, y_new - cy)))
-        z_rb_abs = float(z_abs[nearest_idx])
         radius = float(norm_rb["radius_m"])
         inner_radius = max(1.0, radius - rb_road_width * 0.5)
         outer_radius = radius + rb_road_width * 0.5
 
-        z_abs = _level_centerline_for_roundabout(
+        z_abs, z_rb_abs = _level_centerline_for_roundabout(
             x_new=x_new,
             y_new=y_new,
             z_abs=z_abs,
             center_x=cx,
             center_y=cy,
-            z_rb=z_rb_abs,
+            z_rb=None,
             outer_radius=outer_radius,
             blend_margin=ROUNDABOUT_BLEND_MARGIN_M,
+            dist=s_horiz,
         )
         staged_roundabouts.append(
             {
@@ -1165,6 +1797,11 @@ def build_track_spec(
     origin_elevation = _finite_or_zero(float(z_abs[0]))
     z_rel = z_abs - origin_elevation
     z_rel[0] = 0.0
+
+    # Recompute exact 3D cumulative distance and grade after final elevation leveling.
+    dist_steps_3d = np.hypot(horiz_steps, np.diff(z_rel))
+    dist = np.concatenate(([0.0], np.cumsum(dist_steps_3d)))
+    dist[0] = 0.0
 
     dz = np.gradient(z_rel)
     ds = np.maximum(np.gradient(dist), 1e-6)
@@ -1216,6 +1853,50 @@ def build_track_spec(
             }
         )
 
+    origin_full = {
+        "lat": round(origin_ll["lat"], 7),
+        "lon": round(origin_ll["lon"], 7),
+        "elevation": round(origin_elevation, 2),
+    }
+
+    terrain_grid: dict[str, Any] | None = None
+    ortho_source: str | None = None
+    terrain_sampler = None
+
+    if include_ortho or include_scenery:
+        terrain_grid = build_terrain_grid(
+            points=point_dicts,
+            origin_ll=origin_full,
+            margin_m=150.0,
+            max_grid_dim=96,
+            mdt_sampler=mdt_sampler,
+            offline_demo=offline_demo,
+        )
+        terrain_sampler = make_terrain_grid_sampler(terrain_grid)
+
+        if include_ortho and output_dir is not None:
+            ortho_filename = "terrain_ortho.png"
+            ortho_path = Path(output_dir) / ortho_filename
+            ortho_source = fetch_terrain_orthoimage(
+                terrain_grid=terrain_grid,
+                origin_ll=origin_full,
+                output_path=ortho_path,
+                offline_demo=offline_demo,
+            )
+            terrain_grid["ortho_image_path"] = ortho_filename
+
+    scenery: dict[str, Any] | None = None
+    if include_scenery:
+        scenery = fetch_osm_scenery(
+            points=point_dicts,
+            roundabouts=projected_roundabouts,
+            origin_ll=origin_full,
+            terrain_sampler=terrain_sampler,
+            road_width=float(road_width),
+            shoulder_width=float(shoulder_width),
+            offline_demo=offline_demo,
+        )
+
     dz_steps = np.diff(z_rel)
     elevation_gain = float(np.sum(dz_steps[dz_steps > 0.0]))
     stats = {
@@ -1226,9 +1907,12 @@ def build_track_spec(
         "max_grade_pct": round(_finite_or_zero(float(np.max(np.abs(grade)) * 100.0)), 2),
         "point_count": len(point_dicts),
         "roundabout_count": len(projected_roundabouts),
+        "building_count": len(scenery["buildings"]) if scenery else 0,
+        "tree_count": len(scenery["trees"]) if scenery else 0,
+        "guardrail_count": len(scenery["guardrails"]) if scenery else 0,
     }
 
-    return {
+    spec: dict[str, Any] = {
         "version": "1.0",
         "name": clean_name,
         "slug": slug,
@@ -1236,17 +1920,20 @@ def build_track_spec(
         "shoulder_width": float(shoulder_width),
         "terrain_margin": float(terrain_margin),
         "elevation_smoothing": float(elevation_smoothing),
-        "origin": {
-            "lat": round(origin_ll["lat"], 7),
-            "lon": round(origin_ll["lon"], 7),
-            "elevation": round(origin_elevation, 2),
-        },
+        "origin": origin_full,
         "stats": stats,
         "used_fallback": bool(used_fallback),
         "routing_source": routing_source,
+        "elevation_source": elevation_source,
+        "ortho_source": ortho_source,
         "roundabouts": projected_roundabouts,
         "points": point_dicts,
     }
+    if terrain_grid is not None:
+        spec["terrain_grid"] = terrain_grid
+    if scenery is not None:
+        spec["scenery"] = scenery
+    return spec
 
 
 def save_track_spec(spec: dict[str, Any], path: str | Path) -> Path:

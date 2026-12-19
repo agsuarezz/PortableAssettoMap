@@ -84,6 +84,8 @@ class GenerateRequest(BaseModel):
     snap_to_road: bool = True
     routed_points: list[LatLonPoint] | None = None
     roundabouts: list[RoundaboutInput] | None = None
+    include_scenery: bool = True
+    include_ortho: bool = True
 
     @field_validator("name", mode="before")
     @classmethod
@@ -124,5 +126,9 @@ class JobStatusResponse(BaseModel):
     blender_exported: bool = False
     kn5_exported: bool = False
     roundabout_count: int = 0
+    elevation_source: str | None = None
+    ortho_source: str | None = None
+    building_count: int = 0
+    tree_count: int = 0
     error: str | None = None
     download_url: str | None = None
