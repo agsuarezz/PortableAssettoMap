@@ -45,6 +45,11 @@ def test_frontend_references_api_endpoints_and_request_keys(repo_root: Path) -> 
         "routed_points",
         "roundabouts",
         "kn5_exported",
+        "ign.es/wmts/pnoa-ma",
+        "include_ortho",
+        "include_scenery",
+        "elevation_source",
+        "ortho_source",
     ):
         assert key in combined, f"Frontend src does not reference contract key {key!r}"
 
@@ -100,6 +105,10 @@ def test_no_hardcoded_absolute_user_or_program_paths(repo_root: Path) -> None:
             candidates.extend(sorted(directory.glob("*.py")))
 
     assert candidates, "No source files found to scan"
+    scanned_names = {p.name for p in candidates}
+    assert "scenery_pipeline.py" in scanned_names, (
+        "Expected backend/scenery_pipeline.py to be covered by hardcoded path scan"
+    )
 
     tokens = [t.lower() for t in _forbidden_path_tokens()]
     offenders: list[str] = []

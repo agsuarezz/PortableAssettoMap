@@ -103,6 +103,8 @@ def test_generate_offline_demo_happy_path_and_download(
         "road_width": 7.0,
         "elevation_smoothing": 0.5,
         "offline_demo": True,
+        "include_scenery": True,
+        "include_ortho": True,
     }
     create_resp = api_client.post("/generate", json=payload)
     assert create_resp.status_code == 202, create_resp.text
@@ -127,6 +129,10 @@ def test_generate_offline_demo_happy_path_and_download(
     assert job_data["blender_exported"] is True
     assert job_data["kn5_exported"] is True
     assert job_data["roundabout_count"] >= 1
+    assert job_data["elevation_source"] == "offline_demo"
+    assert job_data["ortho_source"] == "procedural"
+    assert isinstance(job_data["building_count"], int) and job_data["building_count"] >= 0
+    assert isinstance(job_data["tree_count"], int) and job_data["tree_count"] > 0
     assert job_data["download_url"]
 
     dl_resp = api_client.get(job_data["download_url"])
@@ -149,6 +155,10 @@ def test_generate_offline_demo_happy_path_and_download(
         }
         missing = expected - name_set
         assert not missing, f"Downloaded ZIP missing entries: {sorted(missing)}"
+
+        surfaces_ini = zf.read(f"{prefix}/data/surfaces.ini").decode("utf-8")
+        assert "KEY=GRAVEL" in surfaces_ini
+        assert "KEY=WALL" in surfaces_ini
 
         extracted_kn5 = tmp_path / f"{slug}.kn5"
         extracted_kn5.write_bytes(zf.read(kn5_entry))
