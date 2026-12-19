@@ -94,6 +94,8 @@ def _assert_common_zip_contract(
         assert "KEY=ROAD" in surfaces_ini
         assert "KEY=GRASS" in surfaces_ini
         assert "KEY=KERB" in surfaces_ini
+        assert "KEY=GRAVEL" in surfaces_ini
+        assert "KEY=WALL" in surfaces_ini
 
         ui_track = json.loads(zf.read(f"{prefix}/ui/ui_track.json").decode("utf-8"))
         missing_ui_keys = REQUIRED_UI_KEYS - set(ui_track.keys())
