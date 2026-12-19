@@ -32,7 +32,7 @@ def test_frontend_references_api_endpoints_and_request_keys(repo_root: Path) -> 
 
     combined = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in source_files)
 
-    for endpoint in ("/generate", "/jobs/", "/health", "/route/preview"):
+    for endpoint in ("/generate", "/jobs/", "/health", "/route/preview", "/lidar/upload"):
         assert endpoint in combined, f"Frontend src does not reference endpoint {endpoint!r}"
 
     for key in (
@@ -52,6 +52,9 @@ def test_frontend_references_api_endpoints_and_request_keys(repo_root: Path) -> 
         "ortho_source",
         "building_source",
         "Catastro",
+        "lidar_id",
+        "lidar_used",
+        "max_lanes",
     ):
         assert key in combined, f"Frontend src does not reference contract key {key!r}"
 
@@ -110,6 +113,9 @@ def test_no_hardcoded_absolute_user_or_program_paths(repo_root: Path) -> None:
     scanned_names = {p.name for p in candidates}
     assert "scenery_pipeline.py" in scanned_names, (
         "Expected backend/scenery_pipeline.py to be covered by hardcoded path scan"
+    )
+    assert "lidar_pipeline.py" in scanned_names, (
+        "Expected backend/lidar_pipeline.py to be covered by hardcoded path scan"
     )
 
     tokens = [t.lower() for t in _forbidden_path_tokens()]
