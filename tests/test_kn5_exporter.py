@@ -64,10 +64,11 @@ def _extract_name(entry: object) -> str:
 def _extract_forward_z_ac(matrix: list[list[float]]) -> tuple[float, float, float]:
     """Extract normalized AC local +Z forward vector from a 4x4 transform matrix.
 
-    In KN5 (DirectX row-major) a 4x4 node transform stores basis rows X=m[0],
-    Y=m[1], Z=m[2], and translation in m[3][0:3].
+    ``validate_kn5_file`` transposes the serialized KN5 row-major matrix back
+    to standard column-vector ``mat[row][col]`` layout, where column 0 = +X,
+    column 1 = +Y, column 2 = +Z (forward), and column 3 = translation.
     """
-    fx, fy, fz = float(matrix[2][0]), float(matrix[2][1]), float(matrix[2][2])
+    fx, fy, fz = float(matrix[0][2]), float(matrix[1][2]), float(matrix[2][2])
     length = math.sqrt(fx * fx + fy * fy + fz * fz)
     assert length > 1e-6, f"Degenerate forward vector in transform matrix: {matrix}"
     return fx / length, fy / length, fz / length

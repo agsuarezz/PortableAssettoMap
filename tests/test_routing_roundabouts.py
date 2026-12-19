@@ -168,15 +168,18 @@ class TestPreviewRouteMockedOSRMAndOverpass:
         assert osrm_urls_seen, "Expected OSRM endpoint to be called"
         osrm_url = osrm_urls_seen[0]
         # Verify lon,lat ordering in the OSRM request URL (NOT lat,lon).
-        assert f"{wp1[1]},{wp1[0]}" in osrm_url, (
-            f"Expected lon,lat ({wp1[1]},{wp1[0]}) in OSRM URL: {osrm_url}"
-        )
-        assert f"{wp2[1]},{wp2[0]}" in osrm_url, (
-            f"Expected lon,lat ({wp2[1]},{wp2[0]}) in OSRM URL: {osrm_url}"
-        )
-        assert f"{wp1[0]},{wp1[1]}" not in osrm_url, (
-            f"Found reversed lat,lon ({wp1[0]},{wp1[1]}) in OSRM URL: {osrm_url}"
-        )
+        # Extract coordinate pairs after '/driving/' so decimal formatting (e.g. .6f) matches numerically.
+        assert "/driving/" in osrm_url, f"Unexpected OSRM URL format: {osrm_url}"
+        coord_part = osrm_url.split("/driving/", 1)[1].split("?", 1)[0]
+        url_pairs = [
+            tuple(float(v) for v in pair.split(","))
+            for pair in coord_part.split(";")
+        ]
+        assert len(url_pairs) == 2, f"Expected 2 coordinate pairs in OSRM URL: {osrm_url}"
+        assert url_pairs[0][0] == pytest.approx(wp1[1], abs=1e-6), f"Expected lon first in {osrm_url}"
+        assert url_pairs[0][1] == pytest.approx(wp1[0], abs=1e-6), f"Expected lat second in {osrm_url}"
+        assert url_pairs[1][0] == pytest.approx(wp2[1], abs=1e-6), f"Expected lon first in {osrm_url}"
+        assert url_pairs[1][1] == pytest.approx(wp2[0], abs=1e-6), f"Expected lat second in {osrm_url}"
 
         assert overpass_called, "Expected Overpass API to be queried for roundabouts"
         assert result["snapped"] is True
@@ -189,7 +192,7 @@ class TestPreviewRouteMockedOSRMAndOverpass:
 
         assert len(result["roundabouts"]) >= 1
         rb = result["roundabouts"][0]
-        assert float(rb["radius"]) == pytest.approx(15.0, abs=4.0)
+        assert float(rb["radius_m"]) == pytest.approx(15.0, abs=4.0)
         if "lat" in rb and "lon" in rb:
             assert float(rb["lat"]) == pytest.approx(rb_lat, abs=0.0003)
             assert float(rb["lon"]) == pytest.approx(rb_lon, abs=0.0003)
@@ -280,7 +283,7 @@ class TestPreviewRouteMockedOSRMAndOverpass:
         assert result["distance_m"] > 0.0
         assert len(result["roundabouts"]) >= 1
         rb = result["roundabouts"][0]
-        assert 5.0 <= float(rb["radius"]) <= 60.0
+        assert 5.0 <= float(rb["radius_m"]) <= 60.0
         if "lat" in rb and "lon" in rb:
             assert float(rb["lat"]) == pytest.approx(rb_lat, abs=0.0004)
             assert float(rb["lon"]) == pytest.approx(rb_lon, abs=0.0004)
@@ -348,7 +351,7 @@ class TestRoutePreviewEndpoint:
     def test_route_preview_offline_demo_returns_200(self, api_client: TestClient) -> None:
         resp = api_client.post(
             "/route/preview",
-            json={"points": [], "snap_to_road": True, "offline_demo": True},
+            json={"waypoints": [], "snap_to_road": True, "offline_demo": True},
         )
         assert resp.status_code == 200, resp.text
         data = resp.json()
@@ -370,7 +373,7 @@ class TestRoutePreviewEndpoint:
         resp = api_client.post(
             "/route/preview",
             json={
-                "points": [
+                "waypoints": [
                     {"lat": 40.7850, "lon": -4.0010},
                     {"lat": 40.7880, "lon": -3.9970},
                 ],
@@ -386,17 +389,17 @@ class TestRoutePreviewEndpoint:
         assert data["distance_m"] > 0.0
 
     @pytest.mark.parametrize(
-        "points",
+        "waypoints",
         [
             [],
             [{"lat": 40.7850, "lon": -4.0010}],
         ],
     )
     def test_route_preview_fewer_than_two_points_returns_422(
-        self, api_client: TestClient, points: list[dict[str, float]]
+        self, api_client: TestClient, waypoints: list[dict[str, float]]
     ) -> None:
         resp = api_client.post(
             "/route/preview",
-            json={"points": points, "snap_to_road": True, "offline_demo": False},
+            json={"waypoints": waypoints, "snap_to_road": True, "offline_demo": False},
         )
-        assert resp.status_code == 422, f"Expected 422 for points={points}, got {resp.status_code}: {resp.text}"
+        assert resp.status_code == 422, f"Expected 422 for waypoints={waypoints}, got {resp.status_code}: {resp.text}"
