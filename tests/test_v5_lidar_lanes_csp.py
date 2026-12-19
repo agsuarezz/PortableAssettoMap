@@ -61,7 +61,7 @@ def _build_synthetic_las_file(
     Includes:
     - Class 2 ground at z = base_elev_m across x in [-20, 140], y in [-60, 80]
     - Class 6 building roof at z = base_elev_m + 11.5 m inside x in [35, 55], y in [25, 45]
-    - Class 5 tree cluster at z = base_elev_m + 9.0 m near (80, -35), outside road clearance
+    - Class 5 tree grove (12 clusters, 12 m spacing) at z = base_elev_m + 9.0 m south of road
     """
     laspy = pytest.importorskip("laspy")
 
@@ -88,11 +88,14 @@ def _build_synthetic_las_file(
         for by in range(27, 44, 4):
             _add_enu_point(float(bx), float(by), base_elev_m + 11.5, 6)
 
-    # Tree cluster (Class 5) around (80, -35) well outside road/shoulder/building clearance.
-    for dx in (-1.5, 0.0, 1.5):
-        for dy in (-1.5, 0.0, 1.5):
-            z_off = 9.0 if (dx == 0.0 and dy == 0.0) else 7.8
-            _add_enu_point(80.0 + dx, -35.0 + dy, base_elev_m + z_off, 5)
+    # Tree grove (Class 5): 12 clusters (4x3, 12 m apart >= 6 m min spacing), well outside
+    # road/shoulder/building clearance so TREE_MIN_REPLACE_COUNT (10) is satisfied.
+    for tx in (65.0, 77.0, 89.0, 101.0):
+        for ty in (-25.0, -37.0, -49.0):
+            for dx in (-1.5, 0.0, 1.5):
+                for dy in (-1.5, 0.0, 1.5):
+                    z_off = 9.0 if (dx == 0.0 and dy == 0.0) else 7.8
+                    _add_enu_point(tx + dx, ty + dy, base_elev_m + z_off, 5)
 
     x_arr = np.asarray(xs_e, dtype=np.float64)
     y_arr = np.asarray(ys_n, dtype=np.float64)
@@ -320,7 +323,7 @@ def test_lidar_inspect_and_refine_with_synthetic_las(tmp_path: Path) -> None:
     assert int(result.get("buildings_refined", 0)) >= 1, f"Expected refined building, got {result}"
     refined_buildings = result.get("buildings", buildings)
     assert float(refined_buildings[0]["height_m"]) == pytest.approx(11.5, abs=0.8)
-    assert int(result.get("trees_added", 0)) >= 1, f"Expected real Class 5 tree extracted, got {result}"
+    assert int(result.get("trees_added", 0)) >= 10, f"Expected real Class 5 tree grove extracted, got {result}"
 
 
 def test_api_lidar_upload_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
