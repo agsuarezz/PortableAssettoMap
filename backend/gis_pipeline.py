@@ -11,7 +11,7 @@ from typing import Any, Sequence
 
 import numpy as np
 import requests
-from scipy.interpolate import CubicSpline, PchipInterpolator, UnivariateSpline
+from scipy.interpolate import CubicSpline, PchipInterpolator, make_smoothing_spline
 
 EARTH_RADIUS_M = 6_371_000.0
 DEFAULT_SPACING_M = 5.0
@@ -386,26 +386,28 @@ def _interpolate_1d(
 def _smooth_elevation_profile(
     s_new: np.ndarray, z_interp: np.ndarray, elevation_smoothing: float
 ) -> np.ndarray:
-    """Apply longitudinal spline smoothing controlled by elevation_smoothing in [0, 1]."""
+    """Apply natural cubic smoothing spline controlled by elevation_smoothing in [0, 1].
+
+    Uses ``scipy.interpolate.make_smoothing_spline`` with a physically scaled
+    penalty ``lam = (30 * sm)**4 / avg_ds`` (cutoff wavelength scale in meters).
+    Natural boundary conditions prevent endpoint whip while preserving constant
+    climbs exactly.
+    """
     sm = max(0.0, min(1.0, float(elevation_smoothing)))
     n = len(s_new)
-    if sm <= 0.0 or n < 4:
+    if sm <= 0.0 or n < 5:
         return np.asarray(z_interp, dtype=float)
 
-    # Estimate scale-aware smoothing variance from high-frequency second differences
-    # (invariant to constant slope/climb) and detrended elevation spread.
-    z_linear = np.interp(s_new, [s_new[0], s_new[-1]], [z_interp[0], z_interp[-1]])
-    detrended_var = float(np.var(z_interp - z_linear))
-    diff2 = np.diff(z_interp, n=2)
-    noise_var_est = float(np.mean(diff2**2)) / 6.0 if diff2.size > 0 else 0.0
+    diffs = np.diff(s_new)
+    if diffs.size == 0 or not np.all(diffs > 0.0):
+        return np.asarray(z_interp, dtype=float)
 
-    # At sm=1.0, strongly damp noise and sharp steps while preserving overall climb.
-    per_point_var = max(noise_var_est * 2.0, detrended_var * 0.35, 0.05) * (sm**2)
-    s_factor = float(n) * per_point_var
+    avg_ds = float(np.mean(diffs))
+    smoothing_length_m = 30.0 * sm
+    lam = (smoothing_length_m**4) / max(avg_ds, 1e-3)
 
     try:
-        k = min(3, n - 1)
-        spline = UnivariateSpline(s_new, z_interp, k=k, s=s_factor)
+        spline = make_smoothing_spline(s_new, z_interp, lam=lam)
         z_smooth = np.asarray(spline(s_new), dtype=float)
         if np.all(np.isfinite(z_smooth)):
             return z_smooth
@@ -440,12 +442,29 @@ def smooth_and_resample_track(
     if total_length <= 0.0:
         raise ValueError("La longitud total del trazado debe ser mayor que 0 m.")
 
-    n_samples = max(int(min_points), int(round(total_length / spacing_m)) + 1)
-    s_new = np.linspace(0.0, total_length, n_samples)
+    n_rough = max(int(min_points), int(round(total_length / spacing_m)) + 1)
+    # Oversample the parametric curve first, then re-parameterize by true 2D arc length
+    # so consecutive resampled stations maintain uniform spacing even around hairpins.
+    n_dense = max(n_rough * 8, 250)
+    t_dense = np.linspace(0.0, total_length, n_dense)
 
-    x_new = _interpolate_1d(s_orig, xs, s_new, shape_preserving=True)
-    y_new = _interpolate_1d(s_orig, ys, s_new, shape_preserving=True)
-    z_interp = _interpolate_1d(s_orig, zs, s_new, shape_preserving=False)
+    x_dense = _interpolate_1d(s_orig, xs, t_dense, shape_preserving=True)
+    y_dense = _interpolate_1d(s_orig, ys, t_dense, shape_preserving=True)
+    z_dense = _interpolate_1d(s_orig, zs, t_dense, shape_preserving=False)
+
+    dense_steps = np.hypot(np.diff(x_dense), np.diff(y_dense))
+    s_dense = np.concatenate(([0.0], np.cumsum(dense_steps)))
+    total_arc_length = float(s_dense[-1])
+
+    if total_arc_length <= 0.0:
+        raise ValueError("La longitud total del trazado debe ser mayor que 0 m.")
+
+    n_samples = max(int(min_points), int(round(total_arc_length / spacing_m)) + 1)
+    s_new = np.linspace(0.0, total_arc_length, n_samples)
+
+    x_new = np.asarray(np.interp(s_new, s_dense, x_dense), dtype=float)
+    y_new = np.asarray(np.interp(s_new, s_dense, y_dense), dtype=float)
+    z_interp = np.asarray(np.interp(s_new, s_dense, z_dense), dtype=float)
     z_smooth = _smooth_elevation_profile(s_new, z_interp, elevation_smoothing)
 
     # Guarantee exact origin anchor at (0, 0).
