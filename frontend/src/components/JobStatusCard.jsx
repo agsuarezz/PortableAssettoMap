@@ -75,6 +75,28 @@ export default function JobStatusCard({ job }) {
               </strong>
             </div>
             <div className="stat-box">
+              <span className="stat-box__label">Formato AC</span>
+              <strong
+                className={`stat-box__value ${
+                  job.kn5_exported ? "text-ok" : "text-warn"
+                }`}
+              >
+                {job.kn5_exported
+                  ? "KN5 listo (CM)"
+                  : job.blender_exported
+                    ? "FBX (Blender)"
+                    : "No exportado"}
+              </strong>
+            </div>
+            <div className="stat-box">
+              <span className="stat-box__label">Rotondas</span>
+              <strong className="stat-box__value">
+                {Number.isFinite(Number(job.roundabout_count))
+                  ? Number(job.roundabout_count)
+                  : 0}
+              </strong>
+            </div>
+            <div className="stat-box">
               <span className="stat-box__label">Blender 3D</span>
               <strong
                 className={`stat-box__value ${
@@ -117,8 +139,15 @@ export default function JobStatusCard({ job }) {
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
-              Descargar paquete .ZIP para AC
+              Descargar .ZIP listo para Content Manager
             </a>
+          )}
+
+          {job.kn5_exported && (
+            <p className="job-card__cm-note">
+              Arrastra este .zip directamente sobre Content Manager para
+              instalarlo.
+            </p>
           )}
         </div>
       )}
