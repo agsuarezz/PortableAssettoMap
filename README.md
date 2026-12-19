@@ -2,9 +2,18 @@
 
 Herramienta local, gratuita (coste 0 €) y sin Docker para generar **tramos punto a punto** (rally, montaña o *touge*) listos para **Assetto Corsa / Content Manager** a partir de un trazado real seleccionado sobre un mapa abierto.
 
-Permite marcar y arrastrar waypoints sobre OpenStreetMap o vista satelital abierta (Esri World Imagery), **seguir automáticamente carreteras reales vía OSRM**, detectar **rotondas reales vía Overpass (`junction=roundabout`)** con ajuste circular de respaldo, suavizar el perfil longitudinal con splines (`scipy`), construir la malla 3D conducible en **Blender** (modo headless) —incluidas **rotondas 3D**— y exportar de forma **directa y automática un `.kn5` v5** con texturas procedurales embebidas dentro de un `.zip` que **se arrastra directamente a Content Manager**, sin pasos manuales en ksEditor.
+Permite marcar y arrastrar waypoints sobre OpenStreetMap, **ortofoto IGN PNOA-MA (España e Islas Canarias)** o vista satelital abierta (Esri World Imagery), **seguir automáticamente carreteras reales vía OSRM**, detectar **rotondas reales vía Overpass (`junction=roundabout`)** con ajuste circular de respaldo, obtener **elevación de alta precisión LiDAR (IGN MDT05 5 m)** en cascada automática, suavizar el perfil longitudinal con splines (`scipy`), construir la malla 3D conducible en **Blender** (modo headless) —incluidas **rotondas 3D, terreno 2D con ortofoto satelital y entorno 3D realista**— y exportar de forma **directa y automática un `.kn5` v5** con texturas embebidas dentro de un `.zip` que **se arrastra directamente a Content Manager**, sin pasos manuales en ksEditor.
 
-> **Alcance:** Tramos punto a punto con seguimiento automático de carreteras y rotondas reales. El archivo `.fbx` se sigue incluyendo como fuente opcional si deseas editar manualmente la geometría en Blender o ksEditor.
+> **Alcance:** Tramos punto a punto con seguimiento automático de carreteras, rotondas reales, terreno 2D ortofotográfico y mobiliario/entorno 3D. El archivo `.fbx` se sigue incluyendo como fuente opcional si deseas editar manualmente la geometría en Blender o ksEditor.
+
+---
+
+## Novedades clave (V3 — España e Islas Canarias en alto detalle)
+
+- **Elevación de alta precisión para España e Islas Canarias:** cascada automática **IGN MDT05 (LiDAR 5 m)** vía WCS (`servicios.idee.es/wcs-inspire/mdt`, sin API key) → **EU-DEM 25 m** → **Open-Meteo** → **Open-Elevation** → fallback determinista. Incluye corrección de muestreo uniforme sobre longitud de arco real y rampas suaves en rotondas (eliminando picos irreales >30%).
+- **Terreno 2D real + Ortofoto satelital IGN PNOA-MA (15–25 cm):** descarga concurrente de teselas WMTS de `ign.es/wmts/pnoa-ma` (con respaldo automático a **Esri World Imagery** y textura procedural offline), embebida directamente dentro del `.kn5` (`terrain_ortho.png`) y mapeada UV sobre la malla de terreno real.
+- **Entorno 3D realista:** arcenes de grava (`1GRAVEL_shoulder`, `KEY=GRAVEL`), biondas/guardarraíles en curvas (`1WALL_guardrail`, `KEY=WALL`), edificios extruidos reales desde OpenStreetMap (`1WALL_buildings` + `ROOF_buildings`, cuando Overpass responde dentro del timeout), árboles (`TREE_trunks` + `TREE_canopies`), paneles chevron de curva (`SIGN_chevrons`), farolas urbanas y en rotondas (`LAMP_posts`), pórticos de salida/meta (`GANTRY_start` / `GANTRY_finish`) y textura de asfalto **512×512**.
+- **Frontend enriquecido:** selector de 3 capas **`Mapa | PNOA España | Esri`**, toggles independientes para **`Terreno 2D + Ortofoto satelital`** (`include_ortho`) y **`Entorno 3D realista`** (`include_scenery`), e indicadores del trabajo con `elevation_source`, `ortho_source`, recuento de **edificios** y **árboles**.
 
 ---
 
@@ -16,18 +25,19 @@ PortableAssettoMap/
 │   ├── __init__.py
 │   ├── .env.example          # Plantilla de configuración local
 │   ├── requirements.txt      # Dependencias Python (FastAPI, SciPy, Pillow, pytest...)
-│   ├── models.py             # Esquemas Pydantic v2 de la API (incl. /route/preview y campos V2)
-│   ├── gis_pipeline.py       # Routing OSRM, detección de rotondas Overpass/círculo, ENU, splines y demo offline
-│   ├── ac_packager.py        # Empaquetado CM: .kn5, models.ini, map.png, surfaces.ini (incl. KERB), ui_track.json y .zip
+│   ├── models.py             # Esquemas Pydantic v2 (incl. /route/preview, V2 y campos V3)
+│   ├── gis_pipeline.py       # Routing OSRM, rotondas Overpass/círculo, cascada IGN MDT05/EU-DEM, splines y demo offline
+│   ├── scenery_pipeline.py   # Malla de terreno 2D, ortofoto WMTS PNOA/Esri/procedural y entorno 3D (OSM + procedural)
+│   ├── ac_packager.py        # Empaquetado CM: .kn5, models.ini, map.png, surfaces.ini (5 superficies), ui_track.json y .zip
 │   └── main.py               # API FastAPI y ejecución asíncrona de trabajos en segundo plano
 ├── blender_scripts/
-│   ├── generate_track.py     # Script headless de Blender (calzada, terreno, rotondas 3D, empties AC, FBX y KN5)
-│   └── kn5_exporter.py       # Exportador binario directo KN5 v5 con texturas PNG procedurales embebidas
+│   ├── generate_track.py     # Script headless de Blender (calzada, terreno 2D, rotondas 3D, entorno 3D, empties AC, FBX y KN5)
+│   └── kn5_exporter.py       # Exportador binario directo KN5 v5 con asfalto 512x512, ortofoto y texturas de entorno embebidas
 ├── frontend/
 │   ├── .env.example          # Plantilla con VITE_API_BASE_URL
 │   ├── package.json          # React 18 + Vite + Leaflet (sin Google Maps)
-│   └── src/                  # Mapa interactivo, routing en vivo, overlays de rotondas y seguimiento de trabajos
-├── tests/                    # Suite automatizada con pytest (41 tests: GIS, routing, Blender/KN5, API y contratos)
+│   └── src/                  # Selector 3 capas (Mapa | PNOA España | Esri), toggles V3, routing y panel de estado
+├── tests/                    # Suite automatizada con pytest (64 tests: GIS/IGN, ortofoto/entorno, Blender/KN5, API y contratos)
 └── AGENTS.md                 # Especificación del proyecto
 ```
 
@@ -99,7 +109,7 @@ Abre la aplicación en **`http://localhost:5173`**.
 backend\.venv\Scripts\python.exe -m pytest -v
 ```
 
-Resultado verificado: **`41 passed`** (incluye exportación real headless a `.kn5` v5 en Blender, geometría de rotondas, alineación de empties AC, routing/preview mockeado y offline, empaquetado Content Manager, contratos y escaneo de rutas hardcodeadas).
+Resultado verificado: **`64 passed, 0 failed`** (incluye exportación real headless a `.kn5` v5 en Blender con ortofoto y entorno 3D, cascada IGN MDT05 LiDAR 5 m y parser GeoTIFF, regresión de 6 rotondas en Gran Canaria sin picos de pendiente, descarga/cosido de teselas PNOA, filtrado OSM, empaquetado Content Manager, contratos y escaneo de rutas hardcodeadas).
 
 ### Linux / macOS
 
@@ -137,12 +147,29 @@ npm run build
 
 ---
 
-## Selección inteligente de rutas y rotondas en la UI
+## Mapa, capas abiertas, routing y opciones V3 en la UI
 
-- **Seguimiento real de carreteras (OSRM):** al colocar puntos sobre el mapa, el frontend llama a `POST /route/preview` con *debounce* y actualiza en tiempo real la polilínea para ajustarse al trazado vial real.
-- **Toggle *Seguir carreteras / Trazado libre*:** permite alternar entre ajuste automático por carretera (OSRM) y línea directa entre waypoints.
-- **Marcadores arrastrables:** puedes recolocar cualquier waypoint arrastrándolo en el mapa para recalcular la ruta y las rotondas detectadas.
-- **Detección y overlays interactivos de rotondas:** el backend consulta **Overpass API** buscando vías con `junction=roundabout` dentro del entorno de la ruta y aplica un ajuste circular de respaldo sobre los pasos de rotonda de OSRM si Overpass no responde. En el mapa se muestran anillos ámbar interactivos e insignias `↻` con el radio y nombre de cada rotonda, además de un resumen en el panel de control.
+- **Selector de 3 capas base:** **`Mapa | PNOA España | Esri`** para alternar entre OpenStreetMap, la ortofoto oficial **IGN PNOA-MA** (WMTS `OI.OrthoimageCoverage`, hasta zoom 20) y **Esri World Imagery**.
+- **Seguimiento real de carreteras (OSRM):** al colocar o arrastrar waypoints sobre el mapa, el frontend llama a `POST /route/preview` con *debounce* y actualiza en tiempo real la polilínea para ajustarse al trazado vial real.
+- **Toggle *Seguir carreteras / Trazado libre*:** alterna entre ajuste automático por carretera (OSRM) y línea directa entre waypoints.
+- **Toggles V3:**
+  - **`Terreno 2D + Ortofoto satelital`** (`include_ortho`, activado por defecto): construye la malla de terreno real con ortofoto PNOA/Esri (o procedural offline) embebida en el `.kn5`.
+  - **`Entorno 3D realista`** (`include_scenery`, activado por defecto): añade arcenes de grava, biondas, edificios OSM, árboles, paneles chevron, farolas y pórticos de salida/meta.
+- **Detección y overlays interactivos de rotondas:** el backend consulta **Overpass API** (`junction=roundabout`) con ajuste circular de respaldo sobre pasos de rotonda de OSRM. El mapa muestra anillos ámbar interactivos e insignias `↻` con el radio y nombre de cada rotonda.
+- **Indicadores de trabajo completado:** muestra la fuente real de elevación (`IGN MDT05 (5m)`, `EU-DEM (25m)`, `Open-Meteo`, `Open-Elevation`, `Demo offline`, `Fallback`), la fuente de ortofoto (`IGN PNOA`, `Esri Satélite`, `Procedural`) y la insignia de entorno 3D con el número de **edificios** y **árboles**.
+
+---
+
+## Pipeline de elevación de alta precisión y terreno 2D
+
+1. **Cascada de elevación automática** (`backend/gis_pipeline.py`):
+   - **España e Islas Canarias (`is_in_spain_or_canaries`):** consulta prioritaria a **IGN MDT05 (LiDAR 5 m)** vía WCS (`servicios.idee.es/wcs-inspire/mdt`, sin API key) con muestreo bilineal GeoTIFF y relleno de *nodata*.
+   - **Respaldo regional:** **EU-DEM 25 m**.
+   - **Respaldos globales:** **Open-Meteo** → **Open-Elevation** → **fallback determinista**.
+   - **Suavizado y rotondas:** remuestreo uniforme sobre longitud de arco real (sin *overshoot* en curvas cerradas), estaciones DEM uniformes antes del spline longitudinal y nivelado de rotondas con rampas coseno suaves sobre la longitud de arco (eliminando saltos irreales >30%).
+2. **Ortofoto satelital y terreno 2D** (`backend/scenery_pipeline.py`):
+   - Descarga concurrente de teselas Web Mercator WMTS de **IGN PNOA-MA** (`ign.es/wmts/pnoa-ma`, 15–25 cm), con respaldo automático a **Esri World Imagery** y mapa procedural sombreado en modo offline.
+   - El archivo `terrain_ortho.png` generado se embebe directamente en el `.kn5` y se proyecta mediante coordenadas UV planas sobre la malla de terreno real `1GRASS_terrain`.
 
 ---
 
@@ -155,17 +182,22 @@ blender --background --python blender_scripts/generate_track.py -- --input <trac
 ```
 
 El script genera automáticamente:
-- **`<slug>.kn5` (v5)** binario directo mediante `blender_scripts/kn5_exporter.py` (con materiales `ksPerPixel` y texturas PNG procedurales 256×256 embebidas: `asphalt.png`, `asphalt_roundabout.png`, `grass.png`, `kerb.png`)
+- **`<slug>.kn5` (v5)** binario directo mediante `blender_scripts/kn5_exporter.py` (con materiales `ksPerPixel`, asfalto **512×512**, ortofoto `terrain_ortho.png` y texturas de entorno embebidas)
 - **`<slug>.fbx`** opcional orientado para Blender/ksEditor (`axis_forward='-Z'`, `axis_up='Y'`, `FBX_SCALE_ALL`)
-- **Mallas físicas con prefijo `1`:**
-  - `1ROAD_asphalt` (calzada principal)
-  - `1GRASS_terrain` (terreno/arcén perimetral, rebajado bajo el entorno de cada rotonda)
-  - `1ROAD_roundabout_<i>` (anillo de asfalto de cada rotonda detectada)
-  - `1KERB_island_<i>` (bordillo/piano perimetral biselado de la isleta)
-  - `1GRASS_island_<i>` (isleta central de césped)
+- **Mallas físicas (prefijo `1`) y visuales de entorno 3D:**
+  - `1ROAD_asphalt` (calzada principal con asfalto 512×512)
+  - `1GRAVEL_shoulder` (arcenes laterales de grava, `KEY=GRAVEL`)
+  - `1GRASS_terrain` (malla de terreno 2D con UV plana para ortofoto PNOA/Esri/procedural, rebajada bajo rotondas)
+  - `1ROAD_roundabout_<i>`, `1KERB_island_<i>`, `1GRASS_island_<i>` (rotondas 3D con bordillo biselado e isleta de césped)
+  - `1WALL_guardrail` (biondas/guardarraíles en curvas exteriores, `KEY=WALL`)
+  - `1WALL_buildings` y `ROOF_buildings` (edificios extruidos reales desde OpenStreetMap cuando Overpass responde dentro del timeout)
+  - `TREE_trunks` y `TREE_canopies` (vegetación real/forestal o determinista en zonas libres)
+  - `SIGN_chevrons` (paneles chevron de curva)
+  - `LAMP_posts` (farolas urbanas y en rotondas)
+  - `GANTRY_start`, `GANTRY_finish` y `GANTRY_posts` (pórticos de salida y meta)
 - **Empties obligatorios de Assetto Corsa con orientación verificada** (eje local `+Z` alineado con el sentido de avance del tramo y `+Y` hacia arriba):
   - `AC_START_0`, `AC_PIT_0`, `AC_HOTLAP_START_0`, `AC_TIME_0_L`, `AC_TIME_0_R`, `AC_TIME_1_L`, `AC_TIME_1_R`
-- **`blender_export_info.json`** con metadatos de exportación, mallas de rotonda y estado de la exportación `.kn5` (`builtin_ok` por defecto)
+- **`blender_export_info.json`** con metadatos de exportación, modo de terreno (`grid`/`skirt`), `ortho_embedded`, `scenery_meshes` y estado `.kn5`
 
 ---
 
@@ -175,8 +207,8 @@ El script genera automáticamente:
 | :--- | :--- | :--- |
 | `GET` | `/health` | Estado del servidor y disponibilidad/ruta de Blender (`blender_available`, `blender_path`). |
 | `POST` | `/route/preview` | Ajusta waypoints a carreteras reales (OSRM), detecta rotondas (Overpass o ajuste circular de respaldo) y devuelve la polilínea, distancia, fuente y rotondas. |
-| `POST` | `/generate` | Encola la generación asíncrona de un tramo (HTTP `202` con `job_id`). Acepta opcionalmente `snap_to_road`, `routed_points` y `roundabouts`. |
-| `GET` | `/jobs/{job_id}` | Consulta progreso (`0`–`100`), estado (`queued`, `processing_gis`, `generating_3d`, `packaging`, `completed`, `failed`), métricas (`kn5_exported`, `roundabout_count`, etc.) y `download_url`. |
+| `POST` | `/generate` | Encola la generación asíncrona de un tramo (HTTP `202` con `job_id`). Acepta `snap_to_road`, `routed_points`, `roundabouts`, `include_ortho` e `include_scenery`. |
+| `GET` | `/jobs/{job_id}` | Consulta progreso (`0`–`100`), estado (`queued`, `processing_gis`, `generating_3d`, `packaging`, `completed`, `failed`), métricas (`kn5_exported`, `roundabout_count`, `elevation_source`, `ortho_source`, `building_count`, `tree_count`) y `download_url`. |
 | `GET` | `/jobs/{job_id}/download` | Descarga el paquete `application/zip` listo para Content Manager una vez completado el trabajo. |
 
 Ejemplo de cuerpo para `POST /route/preview`:
@@ -184,8 +216,8 @@ Ejemplo de cuerpo para `POST /route/preview`:
 ```json
 {
   "waypoints": [
-    { "lat": 40.7850, "lon": -4.0010 },
-    { "lat": 40.7900, "lon": -3.9950 }
+    { "lat": 27.911037, "lon": -15.405578 },
+    { "lat": 27.9165, "lon": -15.4015 }
   ],
   "snap_to_road": true,
   "offline_demo": false
@@ -204,15 +236,17 @@ Ejemplo de cuerpo para `POST /generate`:
   "road_width": 7.0,
   "elevation_smoothing": 0.5,
   "snap_to_road": true,
+  "include_ortho": true,
+  "include_scenery": true,
   "offline_demo": false
 }
 ```
 
 ### Modo demo offline
 
-Si no dispones de conexión a internet o quieres probar el flujo sin depender de APIs públicas (OSRM / Overpass / Open-Meteo / Open-Elevation):
+Si no dispones de conexión a internet o quieres probar el flujo sin depender de APIs públicas (OSRM / Overpass / IGN / EU-DEM / Open-Meteo / Open-Elevation):
 - En la interfaz web, pulsa **"Cargar tramo demo (offline)"** o activa el checkbox de modo offline.
-- En la API, envía `"offline_demo": true` en `POST /route/preview` o `POST /generate` (no requiere pasar coordenadas; utiliza un trazado determinista de montaña de ~2 km con la rotonda de ejemplo `Rotonda Sierra` y una curva de elevación sintética suave).
+- En la API, envía `"offline_demo": true` en `POST /route/preview` o `POST /generate` (no requiere pasar coordenadas; utiliza un trazado determinista de montaña de ~2 km con la rotonda `Rotonda Sierra`, terreno 2D con ortofoto procedural y entorno 3D determinista).
 
 ---
 
@@ -222,17 +256,17 @@ El archivo `.zip` contiene la estructura estándar `content/tracks/<slug>/`:
 
 ```text
 content/tracks/<slug>/
-├── <slug>.kn5             # Modelo binario KN5 v5 listo para jugar (texturas embebidas)
+├── <slug>.kn5             # Modelo binario KN5 v5 listo para jugar (ortofoto + texturas embebidas)
 ├── models.ini             # Manifiesto [MODEL_0] apuntando a <slug>.kn5
 ├── <slug>.fbx             # Archivo fuente opcional para edición manual en Blender o ksEditor
 ├── map.png                # Minimapa cenital sobre fondo transparente (incluye rotondas)
 ├── README_KSEDITOR.txt    # Instrucciones rápidas de instalación en español
 ├── data/
 │   ├── map.ini            # Escala y offsets sincronizados con map.png
-│   └── surfaces.ini       # Superficies físicas (KEY=ROAD, KEY=GRASS y KEY=KERB)
+│   └── surfaces.ini       # Superficies físicas (ROAD, GRASS, KERB, GRAVEL y WALL)
 └── ui/
-    ├── ui_track.json      # Metadatos del tramo para Content Manager (etiqueta roundabout si aplica)
-    ├── preview.png        # Imagen de vista previa (1022x575, "Listo para Content Manager (.kn5)")
+    ├── ui_track.json      # Metadatos del tramo para Content Manager (fuentes de elevación/ortofoto y entorno)
+    ├── preview.png        # Imagen de vista previa (1022x575)
     └── outline.png        # Silueta blanca del trazado (512x512, incluye rotondas)
 ```
 
@@ -247,16 +281,17 @@ content/tracks/<slug>/
 
 `blender_scripts/kn5_exporter.py` genera el `.kn5` v5 de forma nativa en Python + Blender (sin dependencias externas ni herramientas de pago):
 - Cabecera `sc6969` versión 5 con árbol de nodos recursivo (`TrackRoot`).
-- Texturas PNG 256×256 procedurales sin costuras embebidas directamente en el `.kn5`: `asphalt.png`, `asphalt_roundabout.png`, `grass.png`, `kerb.png`.
-- Materiales `ksPerPixel` (`ROAD_asphalt`, `ROAD_roundabout`, `GRASS_terrain`, `KERB_roundabout`) y división automática de mallas por debajo de 65.535 vértices.
-- Superficie física `KEY=KERB` incluida en `data/surfaces.ini` para las isletas/bordillos de rotondas (`1KERB_island_<i>`).
-- El `.fbx` se sigue generando y empaquetando como fuente opcional por si deseas retocar el tramo manualmente en Blender o ksEditor.
+- Texturas base embebidas (`asphalt.png` a **512×512** con grano, huellas y marcas viales; `asphalt_roundabout.png`, `grass.png`, `kerb.png`), más `terrain_ortho.png` embebida tal cual cuando se activa la ortofoto satelital.
+- Materiales `ksPerPixel` y texturas procedurales sin costuras para grava, biondas, muros/tejados de edificios, troncos/copas de árboles, paneles chevron, farolas y pórticos de salida/meta.
+- Superficies físicas en `data/surfaces.ini`: `KEY=ROAD`, `KEY=GRASS`, `KEY=KERB`, `KEY=GRAVEL` y `KEY=WALL`.
+- División automática de mallas por debajo de 65.535 vértices; el `.fbx` se sigue empaquetando como fuente opcional.
 
 ---
 
 ## Licencia y atribución
 
-- Datos de mapas, trazados y rotondas: © colaboradores de **OpenStreetMap** (Overpass API y tiles OSM).
+- Datos de mapas, trazados, edificios y rotondas: © colaboradores de **OpenStreetMap** (Overpass API y tiles OSM).
 - Enrutado sobre carretera real: **OSRM** (perfil de conducción público).
-- Imagen satelital: **Esri World Imagery** (uso abierto/atribución según proveedor).
-- Elevación: APIs públicas abiertas (**Open-Meteo** / **Open-Elevation**) con fallback determinista offline.
+- Elevación LiDAR 5 m y ortofoto aérea en España e Islas Canarias: © **Instituto Geográfico Nacional (IGN) / PNOA-MA / IDEE** (CC-BY 4.0, servicios WCS `servicios.idee.es/wcs-inspire/mdt` y WMTS `ign.es/wmts/pnoa-ma`).
+- Imagen satelital de respaldo: **Esri World Imagery** (uso abierto/atribución según proveedor).
+- Elevación de respaldo: **EU-DEM (25 m)**, **Open-Meteo** y **Open-Elevation** con fallback determinista offline.
