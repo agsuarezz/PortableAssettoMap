@@ -60,6 +60,10 @@ export default function ControlPanel({
   onOfflineDemoChange,
   snapToRoad,
   onSnapToRoadChange,
+  includeOrtho,
+  onIncludeOrthoChange,
+  includeScenery,
+  onIncludeSceneryChange,
   routePreview,
   isRouting,
   routingHint,
@@ -198,39 +202,79 @@ export default function ControlPanel({
           </div>
         </div>
 
-        <label className="toggle-card" htmlFor="snap-to-road">
-          <input
-            id="snap-to-road"
-            type="checkbox"
-            className="toggle-input"
-            checked={snapToRoad}
-            onChange={(e) => onSnapToRoadChange?.(e.target.checked)}
-            disabled={isBusy}
-          />
-          <span className="toggle-switch" aria-hidden="true" />
-          <span className="toggle-copy">
-            <strong>Seguir carreteras</strong>
-            <span>
-              Ajuste automático a carreteras y detección de rotondas
+        <div className="toggle-group" role="group" aria-label="Opciones de generación">
+          <label className="toggle-card toggle-card--compact" htmlFor="include-ortho">
+            <input
+              id="include-ortho"
+              name="include_ortho"
+              type="checkbox"
+              className="toggle-input"
+              checked={includeOrtho}
+              onChange={(e) => onIncludeOrthoChange?.(e.target.checked)}
+              disabled={isBusy}
+            />
+            <span className="toggle-switch" aria-hidden="true" />
+            <span className="toggle-copy">
+              <strong>Terreno 2D + Ortofoto satelital</strong>
+              <span>
+                Usa LiDAR IGN MDT05 (5 m) y ortofoto PNOA España/Canarias
+              </span>
             </span>
-          </span>
-        </label>
+          </label>
 
-        <label className="toggle-card" htmlFor="offline-demo">
-          <input
-            id="offline-demo"
-            type="checkbox"
-            className="toggle-input"
-            checked={offlineDemo}
-            onChange={(e) => onOfflineDemoChange(e.target.checked)}
-            disabled={isBusy}
-          />
-          <span className="toggle-switch" aria-hidden="true" />
-          <span className="toggle-copy">
-            <strong>Modo demo offline</strong>
-            <span>Usa el tramo de montaña determinista sin internet</span>
-          </span>
-        </label>
+          <label className="toggle-card toggle-card--compact" htmlFor="include-scenery">
+            <input
+              id="include-scenery"
+              name="include_scenery"
+              type="checkbox"
+              className="toggle-input"
+              checked={includeScenery}
+              onChange={(e) => onIncludeSceneryChange?.(e.target.checked)}
+              disabled={isBusy}
+            />
+            <span className="toggle-switch" aria-hidden="true" />
+            <span className="toggle-copy">
+              <strong>Entorno 3D realista</strong>
+              <span>
+                Edificios, árboles, arcenes de grava, biondas, señales y pórticos
+              </span>
+            </span>
+          </label>
+
+          <label className="toggle-card toggle-card--compact" htmlFor="snap-to-road">
+            <input
+              id="snap-to-road"
+              type="checkbox"
+              className="toggle-input"
+              checked={snapToRoad}
+              onChange={(e) => onSnapToRoadChange?.(e.target.checked)}
+              disabled={isBusy}
+            />
+            <span className="toggle-switch" aria-hidden="true" />
+            <span className="toggle-copy">
+              <strong>Seguir carreteras</strong>
+              <span>
+                Ajuste automático a carreteras y detección de rotondas
+              </span>
+            </span>
+          </label>
+
+          <label className="toggle-card toggle-card--compact" htmlFor="offline-demo">
+            <input
+              id="offline-demo"
+              type="checkbox"
+              className="toggle-input"
+              checked={offlineDemo}
+              onChange={(e) => onOfflineDemoChange(e.target.checked)}
+              disabled={isBusy}
+            />
+            <span className="toggle-switch" aria-hidden="true" />
+            <span className="toggle-copy">
+              <strong>Modo demo offline</strong>
+              <span>Usa el tramo de montaña determinista sin internet</span>
+            </span>
+          </label>
+        </div>
 
         <div className="route-summary-card">
           <div className="route-summary">
@@ -331,7 +375,7 @@ export default function ControlPanel({
       <JobStatusCard job={job} />
 
       <footer className="sidebar__footer">
-        Mapas: OpenStreetMap y Esri World Imagery · Procesado 100% local
+        Mapas: OSM, IGN PNOA y Esri · Procesado 100% local
       </footer>
     </aside>
   );
