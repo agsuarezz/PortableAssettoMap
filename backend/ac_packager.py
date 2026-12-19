@@ -239,6 +239,12 @@ def _extract_v3_metadata(track_spec: dict[str, Any]) -> dict[str, Any]:
     scenery = track_spec.get("scenery") or {}
     elev_src = str(track_spec.get("elevation_source") or stats.get("elevation_source") or "").strip()
     ortho_src = str(track_spec.get("ortho_source") or stats.get("ortho_source") or "").strip()
+    building_src = str(
+        track_spec.get("building_source")
+        or stats.get("building_source")
+        or scenery.get("building_source")
+        or ""
+    ).strip()
     building_count = int(
         stats.get("building_count")
         if stats.get("building_count") is not None
@@ -252,6 +258,7 @@ def _extract_v3_metadata(track_spec: dict[str, Any]) -> dict[str, Any]:
     return {
         "elevation_source": elev_src,
         "ortho_source": ortho_src,
+        "building_source": building_src,
         "building_count": max(0, building_count),
         "tree_count": max(0, tree_count),
     }
@@ -268,6 +275,8 @@ def _format_source_label(code: str) -> str:
         "ign_pnoa": "IGN PNOA",
         "esri_world_imagery": "Esri Satélite",
         "procedural": "Procedural",
+        "catastro_es": "Catastro España",
+        "overpass": "OpenStreetMap",
     }
     return labels.get(code, code)
 
@@ -532,9 +541,15 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
     if v3_meta["ortho_source"]:
         meta_bits.append(f"ortofoto {_format_source_label(v3_meta['ortho_source'])}")
     if v3_meta["building_count"] > 0 or v3_meta["tree_count"] > 0:
-        meta_bits.append(
-            f"escenario ({v3_meta['building_count']} edificios, {v3_meta['tree_count']} árboles)"
+        scenery_desc = (
+            f"escenario ({v3_meta['building_count']} edificios, {v3_meta['tree_count']} árboles"
         )
+        if v3_meta["building_source"]:
+            scenery_desc += f", edificios {_format_source_label(v3_meta['building_source'])}"
+        scenery_desc += ")"
+        meta_bits.append(scenery_desc)
+    elif v3_meta["building_source"]:
+        meta_bits.append(f"edificios {_format_source_label(v3_meta['building_source'])}")
     if meta_bits:
         desc += " Fuentes: " + ", ".join(meta_bits) + "."
     if used_fallback:

@@ -25,6 +25,7 @@ from mathutils import Vector
 ROAD_MESH_NAME = "1ROAD_asphalt"
 SHOULDER_MESH_NAME = "1GRAVEL_shoulder"
 TERRAIN_MESH_NAME = "1GRASS_terrain"
+TERRAIN_FAR_MESH_NAME = "1GRASS_terrain_far"
 GUARDRAIL_MESH_NAME = "1WALL_guardrail"
 BUILDING_WALL_MESH_NAME = "1WALL_buildings"
 BUILDING_ROOF_MESH_NAME = "ROOF_buildings"
@@ -54,6 +55,12 @@ GANTRY_MATERIAL_NAME = "GANTRY_banner"
 EMPTY_HEIGHT_ABOVE_ROAD = 0.8
 ROUNDABOUT_SEGMENTS = 48
 CORRIDOR_MASK_RADIUS_M = 160.0
+FAR_CORRIDOR_RADIUS_M = 280.0
+FAR_ROAD_CUTOUT_M = 45.0
+FAR_ROUNDABOUT_CUTOUT_PAD_M = 30.0
+FAR_BOUNDARY_DIP_M = 1.2
+NEAR_TERRAIN_OFFSETS: tuple[float, ...] = (0.0, 3.0, 8.0, 16.0, 30.0, 50.0, 70.0)
+NEAR_TERRAIN_BLEND_M = 18.0
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -727,15 +734,170 @@ def _nearest_road_distance_and_z(
     return math.sqrt(best_d2), best_z
 
 
-def _build_terrain_grid_mesh(
+def _sample_terrain_grid_bilinear(
+    terrain_grid: dict[str, Any],
+    x: float,
+    y: float,
+    fallback_z: float,
+) -> float:
+    """Bilinearly sample terrain_grid['elevations'] at world (x, y) in meters."""
+    elevs = terrain_grid["elevations"]
+    rows = len(elevs)
+    cols = len(elevs[0])
+    origin_x = float(terrain_grid["origin_x"])
+    origin_y = float(terrain_grid["origin_y"])
+    width_m = float(terrain_grid["width_m"])
+    height_m = float(terrain_grid["height_m"])
+
+    fx = max(0.0, min(1.0, (x - origin_x) / width_m)) * float(cols - 1)
+    fy = max(0.0, min(1.0, (y - origin_y) / height_m)) * float(rows - 1)
+    c0 = min(int(math.floor(fx)), cols - 2)
+    r0 = min(int(math.floor(fy)), rows - 2)
+    c1 = c0 + 1
+    r1 = r0 + 1
+    tx = fx - c0
+    ty = fy - r0
+
+    def _cell(r: int, c: int) -> float:
+        row = elevs[r]
+        if not isinstance(row, list) or c >= len(row):
+            return fallback_z
+        val = float(row[c])
+        return val if math.isfinite(val) else fallback_z
+
+    z00 = _cell(r0, c0)
+    z10 = _cell(r0, c1)
+    z01 = _cell(r1, c0)
+    z11 = _cell(r1, c1)
+
+    z0 = z00 + (z10 - z00) * tx
+    z1 = z01 + (z11 - z01) * tx
+    return z0 + (z1 - z0) * ty
+
+
+def _build_near_terrain_ribbon(
     terrain_grid: dict[str, Any],
     points: list[dict[str, float]],
+    rights: list[Vector],
     road_width: float,
     shoulder_width: float,
     roundabouts: list[dict[str, float]] | None = None,
-    corridor_radius_m: float = CORRIDOR_MASK_RADIUS_M,
+    buckets: dict[tuple[int, int], list[int]] | None = None,
+    cell_size: float = 32.0,
 ) -> bpy.types.Object:
-    """Build corridor-masked 2D orthophoto terrain grid mesh named 1GRASS_terrain."""
+    """Build Zone 1 high-res road-conforming terrain ribbon named 1GRASS_terrain."""
+    origin_x = float(terrain_grid["origin_x"])
+    origin_y = float(terrain_grid["origin_y"])
+    width_m = float(terrain_grid["width_m"])
+    height_m = float(terrain_grid["height_m"])
+
+    half_w = road_width * 0.5
+    shoulder_w = max(shoulder_width, 0.5)
+    base_lat = half_w + shoulder_w
+    safety_road_r = base_lat + 1.5
+    rb_list = roundabouts or []
+
+    if buckets is None:
+        buckets, cell_size = _build_road_spatial_index(points, cell_size=cell_size)
+
+    _, outer_rights, _ = compute_frames(points, smooth_window=5)
+    ring_count = len(NEAR_TERRAIN_OFFSETS)
+    max_search_m = max(48.0, safety_road_r + 16.0)
+
+    vertices: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+
+    def _add_side_strip(side_sign: float) -> None:
+        base_v = len(vertices)
+        for i, p in enumerate(points):
+            center = Vector((p["x"], p["y"], p["z"]))
+            z_road = p["z"]
+            r_inner = rights[i]
+            r_outer = outer_rights[i]
+
+            for off in NEAR_TERRAIN_OFFSETS:
+                lat_mag = base_lat + off
+                # Exact flush alignment at off == 0.0; gently smooth outer normal on bends.
+                normal_blend = 0.0 if off <= 0.0 else min(off / 30.0, 1.0) * 0.65
+                blended = r_inner.lerp(r_outer, normal_blend)
+                if blended.length > 1e-6:
+                    blended.normalize()
+                else:
+                    blended = r_inner
+                pos = center + blended * (side_sign * lat_mag)
+
+                if off <= 0.0:
+                    vz = z_road - 0.14
+                else:
+                    z_lidar = _sample_terrain_grid_bilinear(terrain_grid, pos.x, pos.y, z_road - 0.14)
+                    if off < NEAR_TERRAIN_BLEND_M:
+                        t = off / NEAR_TERRAIN_BLEND_M
+                        w = 0.5 * (1.0 - math.cos(math.pi * t))
+                        vz = (z_road - 0.14) * (1.0 - w) + z_lidar * w
+                    else:
+                        vz = z_lidar
+
+                # Safety clamp against folding back near any road segment.
+                d_near, z_near = _nearest_road_distance_and_z(
+                    pos.x, pos.y, points, buckets, cell_size, max_search_m=max_search_m
+                )
+                if off <= 0.0:
+                    # Keep ring 0 flush with shoulder outer edge, never above road centerline.
+                    if d_near <= safety_road_r:
+                        vz = min(vz, z_near - 0.14)
+                elif d_near <= safety_road_r:
+                    vz = min(vz, z_near - 0.35)
+
+                # Safety clamp against any roundabout footprint.
+                for rb in rb_list:
+                    rdx = pos.x - rb["center_x"]
+                    rdy = pos.y - rb["center_y"]
+                    if rdx * rdx + rdy * rdy <= (rb["outer_radius"] + 1.5) ** 2:
+                        vz = min(vz, rb["z"] - 0.45)
+
+                u = max(0.0, min(1.0, (pos.x - origin_x) / width_m))
+                v = max(0.0, min(1.0, (pos.y - origin_y) / height_m))
+                vertices.append((pos.x, pos.y, vz))
+                uvs.append((u, v))
+
+        for i in range(len(points) - 1):
+            row0 = base_v + i * ring_count
+            row1 = base_v + (i + 1) * ring_count
+            for k in range(ring_count - 1):
+                a = row0 + k
+                b = row0 + k + 1
+                c = row1 + k + 1
+                d = row1 + k
+                if side_sign > 0:
+                    faces.append((a, b, c, d))
+                else:
+                    faces.append((b, a, d, c))
+
+    _add_side_strip(-1.0)
+    _add_side_strip(1.0)
+
+    mat = _get_or_create_material(
+        TERRAIN_MATERIAL_NAME,
+        base_color=(0.18, 0.28, 0.12, 1.0),
+        roughness=0.92,
+        specular=0.10,
+    )
+    return _build_mesh_object(TERRAIN_MESH_NAME, vertices, faces, uvs, mat)
+
+
+def _build_terrain_far_grid_mesh(
+    terrain_grid: dict[str, Any],
+    points: list[dict[str, float]],
+    roundabouts: list[dict[str, float]] | None = None,
+    corridor_radius_m: float = FAR_CORRIDOR_RADIUS_M,
+    road_cutout_m: float = FAR_ROAD_CUTOUT_M,
+    roundabout_cutout_pad_m: float = FAR_ROUNDABOUT_CUTOUT_PAD_M,
+    boundary_dip_m: float = FAR_BOUNDARY_DIP_M,
+    buckets: dict[tuple[int, int], list[int]] | None = None,
+    cell_size: float = 32.0,
+) -> bpy.types.Object | None:
+    """Build Zone 2 far background LiDAR mesh (1GRASS_terrain_far) cutting out the road corridor."""
     elevs = terrain_grid["elevations"]
     rows = len(elevs)
     cols = len(elevs[0])
@@ -746,22 +908,27 @@ def _build_terrain_grid_mesh(
     dx = width_m / float(cols - 1)
     dy = height_m / float(rows - 1)
 
-    half_w = road_width * 0.5
-    shoulder_w = max(shoulder_width, 0.5)
-    inner_flat = half_w + shoulder_w + 3.0
-    outer_blend = half_w + shoulder_w + 18.0
-    blend_span = max(outer_blend - inner_flat, 1e-6)
-
-    buckets, cell_size = _build_road_spatial_index(points, cell_size=32.0)
-
-    # Precompute keep-mask per vertex (within corridor_radius_m of road or any roundabout).
-    keep_vert = [[False] * cols for _ in range(rows)]
-    corridor_r2 = corridor_radius_m * corridor_radius_m
     rb_list = roundabouts or []
+    if buckets is None:
+        buckets, cell_size = _build_road_spatial_index(points, cell_size=cell_size)
 
-    # Fast coarse check using buckets plus exact segment distance only for kept vertices.
+    corridor_r2 = corridor_radius_m * corridor_radius_m
     cell_search = int(math.ceil(corridor_radius_m / cell_size))
-    vert_dist_z: dict[tuple[int, int], tuple[float, float]] = {}
+
+    keep_vert = [[False] * cols for _ in range(rows)]
+    cutout_vert = [[False] * cols for _ in range(rows)]
+
+    def _in_cutout_zone(px: float, py: float, d_road: float | None = None) -> bool:
+        for rb in rb_list:
+            rdx = px - rb["center_x"]
+            rdy = py - rb["center_y"]
+            if rdx * rdx + rdy * rdy <= (rb["outer_radius"] + roundabout_cutout_pad_m) ** 2:
+                return True
+        if d_road is None:
+            d_road, _ = _nearest_road_distance_and_z(
+                px, py, points, buckets, cell_size, max_search_m=road_cutout_m + 32.0
+            )
+        return d_road <= road_cutout_m
 
     for r in range(rows):
         vy = origin_y + r * dy
@@ -790,37 +957,45 @@ def _build_terrain_grid_mesh(
                         break
                 if not has_nearby_bucket:
                     continue
-            d_road, z_road = _nearest_road_distance_and_z(
+
+            d_road, _ = _nearest_road_distance_and_z(
                 vx, vy, points, buckets, cell_size, max_search_m=corridor_radius_m + 40.0
             )
             if near_rb or d_road * d_road <= corridor_r2:
                 keep_vert[r][c] = True
-                vert_dist_z[(r, c)] = (d_road, z_road)
+                if _in_cutout_zone(vx, vy, d_road=d_road):
+                    cutout_vert[r][c] = True
 
-    # Guarantee at least a fallback inclusion if corridor mask excluded everything.
-    if not vert_dist_z:
-        for r in range(rows):
-            vy = origin_y + r * dy
-            for c in range(cols):
-                vx = origin_x + c * dx
-                d_road, z_road = _nearest_road_distance_and_z(vx, vy, points, buckets, cell_size, 1e6)
-                keep_vert[r][c] = True
-                vert_dist_z[(r, c)] = (d_road, z_road)
-
-    # Include any quad that has at least one kept corner (collect all 4 corners).
-    used_verts: set[tuple[int, int]] = set()
     kept_quads: list[tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]] = []
+    cutout_quad_verts: set[tuple[int, int]] = set()
+    used_verts: set[tuple[int, int]] = set()
+
     for r in range(rows - 1):
         for c in range(cols - 1):
-            if (
-                keep_vert[r][c]
-                or keep_vert[r][c + 1]
-                or keep_vert[r + 1][c + 1]
-                or keep_vert[r + 1][c]
-            ):
-                quad = ((r, c), (r, c + 1), (r + 1, c + 1), (r + 1, c))
-                kept_quads.append(quad)
-                used_verts.update(quad)
+            quad = ((r, c), (r, c + 1), (r + 1, c + 1), (r + 1, c))
+            if not any(keep_vert[qr][qc] for qr, qc in quad):
+                continue
+
+            # Omit if any corner is inside cutout zone.
+            if any(cutout_vert[qr][qc] for qr, qc in quad):
+                cutout_quad_verts.update(quad)
+                continue
+
+            # Omit if quad center lies inside cutout zone (protects against coarse grid cells).
+            qcx = origin_x + (c + 0.5) * dx
+            qcy = origin_y + (r + 0.5) * dy
+            if _in_cutout_zone(qcx, qcy):
+                cutout_quad_verts.update(quad)
+                continue
+
+            kept_quads.append(quad)
+            used_verts.update(quad)
+
+    if not kept_quads:
+        return None
+
+    # Any kept vertex bordering an omitted cutout quad dips beneath Zone 1's outer rim.
+    inner_boundary_verts = used_verts.intersection(cutout_quad_verts)
 
     vertices: list[tuple[float, float, float]] = []
     uvs: list[tuple[float, float]] = []
@@ -832,28 +1007,7 @@ def _build_terrain_grid_mesh(
         z_raw = float(elevs[r][c])
         if not math.isfinite(z_raw):
             z_raw = points[0]["z"]
-
-        info = vert_dist_z.get((r, c))
-        if info is None:
-            info = _nearest_road_distance_and_z(
-                vx, vy, points, buckets, cell_size, max_search_m=corridor_radius_m + 60.0
-            )
-        d_road, z_road = info
-
-        if d_road <= inner_flat:
-            vz = z_road - 0.20
-        elif d_road < outer_blend:
-            t = (d_road - inner_flat) / blend_span
-            w = 0.5 * (1.0 - math.cos(math.pi * t))
-            vz = (z_road - 0.20) * (1.0 - w) + z_raw * w
-        else:
-            vz = z_raw
-
-        for rb in rb_list:
-            rdx = vx - rb["center_x"]
-            rdy = vy - rb["center_y"]
-            if rdx * rdx + rdy * rdy <= (rb["outer_radius"] + 2.0) ** 2:
-                vz = min(vz, rb["z"] - 0.42)
+        vz = z_raw - boundary_dip_m if (r, c) in inner_boundary_verts else z_raw
 
         u = max(0.0, min(1.0, (vx - origin_x) / width_m))
         v = max(0.0, min(1.0, (vy - origin_y) / height_m))
@@ -879,7 +1033,7 @@ def _build_terrain_grid_mesh(
         roughness=0.92,
         specular=0.10,
     )
-    return _build_mesh_object(TERRAIN_MESH_NAME, vertices, faces, uvs, mat)
+    return _build_mesh_object(TERRAIN_FAR_MESH_NAME, vertices, faces, uvs, mat)
 
 
 def build_terrain_mesh(
@@ -891,17 +1045,28 @@ def build_terrain_mesh(
     terrain_margin: float,
     roundabouts: list[dict[str, float]] | None = None,
     terrain_grid: dict[str, Any] | None = None,
-) -> tuple[bpy.types.Object, str]:
-    """Build 1GRASS_terrain as a real 2D ortho grid (when available) or skirt fallback."""
+) -> tuple[bpy.types.Object, bpy.types.Object | None, str]:
+    """Build two-zone road-conforming terrain (when grid present) or V2 skirt fallback."""
     if _is_valid_terrain_grid(terrain_grid):
-        obj = _build_terrain_grid_mesh(
+        buckets, cell_size = _build_road_spatial_index(points, cell_size=32.0)
+        near_obj = _build_near_terrain_ribbon(
             terrain_grid,  # type: ignore[arg-type]
             points,
+            rights,
             road_width,
             shoulder_width,
             roundabouts=roundabouts,
+            buckets=buckets,
+            cell_size=cell_size,
         )
-        return obj, "grid"
+        far_obj = _build_terrain_far_grid_mesh(
+            terrain_grid,  # type: ignore[arg-type]
+            points,
+            roundabouts=roundabouts,
+            buckets=buckets,
+            cell_size=cell_size,
+        )
+        return near_obj, far_obj, "grid"
 
     half_w = road_width * 0.5
     shoulder_w = max(shoulder_width, 0.5)
@@ -1026,7 +1191,7 @@ def build_terrain_mesh(
         roughness=0.92,
         specular=0.10,
     )
-    return _build_mesh_object(TERRAIN_MESH_NAME, vertices, faces, uvs, mat), "skirt"
+    return _build_mesh_object(TERRAIN_MESH_NAME, vertices, faces, uvs, mat), None, "skirt"
 
 
 # ---------------------------------------------------------------------------
@@ -1383,7 +1548,7 @@ def build_building_meshes(raw_buildings: Any, fallback_z: float = 0.0) -> list[s
 
         base_z = float(b.get("base_z", b.get("z", fallback_z)))
         height_m = max(float(b.get("height_m", b.get("height", 6.5))), 2.5)
-        z_bot = base_z - 1.5
+        z_bot = base_z - 2.5
         z_top = base_z + height_m
         v_top = (z_top - z_bot) / 6.0
 
@@ -1445,8 +1610,80 @@ def build_building_meshes(raw_buildings: Any, fallback_z: float = 0.0) -> list[s
     return created
 
 
+def _append_foliage_cluster(
+    vertices: list[tuple[float, float, float]],
+    uvs: list[tuple[float, float]],
+    faces: list[tuple[int, ...]],
+    cx: float,
+    cy: float,
+    cz: float,
+    rx: float,
+    ry: float,
+    rz: float,
+    yaw: float,
+    seed: int,
+    sides: int = 8,
+) -> None:
+    """Append an organic low-poly 8-sided rounded foliage dome with outward normals."""
+    two_pi = 2.0 * math.pi
+    bot_pole = len(vertices)
+    vertices.append((cx, cy, cz - rz * 0.72))
+    uvs.append((0.5, 0.0))
+
+    top_pole = len(vertices)
+    vertices.append((cx, cy, cz + rz * 0.96))
+    uvs.append((0.5, 1.0))
+
+    def _wobble(ring_id: int, s: int) -> float:
+        raw = math.sin(seed * 3.17 + ring_id * 1.91 + s * 2.43)
+        return 1.0 + 0.11 * raw
+
+    lower_ring = len(vertices)
+    for s in range(sides):
+        ang = yaw + (s / float(sides)) * two_pi
+        w = _wobble(0, s)
+        z_j = math.sin(seed * 1.7 + s * 2.9) * rz * 0.08
+        vertices.append(
+            (
+                cx + rx * 0.94 * w * math.cos(ang),
+                cy + ry * 0.94 * w * math.sin(ang),
+                cz - rz * 0.30 + z_j,
+            )
+        )
+        uvs.append((s / float(sides), 0.30))
+
+    upper_ring = len(vertices)
+    half_step = math.pi / float(sides)
+    for s in range(sides):
+        ang = yaw + half_step + (s / float(sides)) * two_pi
+        w = _wobble(1, s)
+        z_j = math.cos(seed * 2.3 + s * 2.1) * rz * 0.08
+        vertices.append(
+            (
+                cx + rx * 0.76 * w * math.cos(ang),
+                cy + ry * 0.76 * w * math.sin(ang),
+                cz + rz * 0.44 + z_j,
+            )
+        )
+        uvs.append(((s + 0.5) / float(sides), 0.72))
+
+    for s in range(sides):
+        s_next = (s + 1) % sides
+        l0 = lower_ring + s
+        l1 = lower_ring + s_next
+        u0 = upper_ring + s
+        u1 = upper_ring + s_next
+        # Bottom cap (outward -Z normal).
+        faces.append((bot_pole, l1, l0))
+        # Mid skirt split into 2 tris following the staggered ring cleanly.
+        faces.append((l0, l1, u0))
+        faces.append((l1, u1, u0))
+        # Top cap (outward +Z normal).
+        faces.append((u0, u1, top_pole))
+
+
 def build_tree_meshes(raw_trees: Any, fallback_z: float = 0.0) -> list[str]:
-    """Build low-poly visual TREE_trunks (6-sided) and TREE_canopies (2-tier cones)."""
+    """Build organic multi-cluster TREE_trunks (6-sided) and TREE_canopies (3 rounded domes)."""
     if not isinstance(raw_trees, list) or not raw_trees:
         return []
 
@@ -1471,9 +1708,9 @@ def build_tree_meshes(raw_trees: Any, fallback_z: float = 0.0) -> list[str]:
         radius = max(float(tr.get("radius_m", tr.get("radius", tr.get("canopy_radius", height_m * 0.34)))), 1.0)
         rot_offset = (idx * 0.73) % two_pi
 
-        # 6-sided tapered trunk sunk -0.5 m into terrain.
-        z_bot = tz - 0.5
-        z_top = tz + height_m * 0.48
+        # 6-sided tapered trunk seated -0.45 m into terrain up to ~0.58 * height_m.
+        z_bot = tz - 0.45
+        z_top = tz + height_m * 0.58
         r_bot = max(0.18, radius * 0.14)
         r_top = max(0.10, radius * 0.08)
         base_v = len(t_verts)
@@ -1494,24 +1731,34 @@ def build_tree_meshes(raw_trees: Any, fallback_z: float = 0.0) -> list[str]:
             # Outward radial winding.
             t_faces.append((b0, b1, t1, t0))
 
-        # 2-tier low-poly canopy cones.
-        tiers = (
-            (tz + height_m * 0.34, tz + height_m * 0.80, radius * 1.05, rot_offset),
-            (tz + height_m * 0.58, tz + height_m * 1.04, radius * 0.74, rot_offset + math.pi / sides),
+        # 3 overlapping, slightly offset organic rounded foliage clusters.
+        a1 = rot_offset + 0.45
+        a2 = rot_offset + 2.75
+        clusters = (
+            (tx, ty, tz + height_m * 0.72, radius * 0.96, radius * 0.90, height_m * 0.30, rot_offset, idx * 3 + 1),
+            (
+                tx + math.cos(a1) * radius * 0.42,
+                ty + math.sin(a1) * radius * 0.42,
+                tz + height_m * 0.62,
+                radius * 0.76,
+                radius * 0.70,
+                height_m * 0.25,
+                a1,
+                idx * 3 + 2,
+            ),
+            (
+                tx + math.cos(a2) * radius * 0.38,
+                ty + math.sin(a2) * radius * 0.38,
+                tz + height_m * 0.78,
+                radius * 0.68,
+                radius * 0.64,
+                height_m * 0.24,
+                a2,
+                idx * 3 + 3,
+            ),
         )
-        for z_c_bot, z_c_top, r_c, tier_rot in tiers:
-            apex_i = len(c_verts)
-            c_verts.append((tx, ty, z_c_top))
-            c_uvs.append((0.5, 1.0))
-            ring_start = len(c_verts)
-            for s in range(sides):
-                ang = tier_rot + (s / float(sides)) * two_pi
-                c_verts.append((tx + r_c * math.cos(ang), ty + r_c * math.sin(ang), z_c_bot))
-                c_uvs.append((s / float(sides), 0.0))
-            for s in range(sides):
-                s_next = (s + 1) % sides
-                # CCW from outside -> outward/upward normal.
-                c_faces.append((ring_start + s, ring_start + s_next, apex_i))
+        for cx, cy, cz, rx, ry, rz, yaw, seed in clusters:
+            _append_foliage_cluster(c_verts, c_uvs, c_faces, cx, cy, cz, rx, ry, rz, yaw, seed, sides=8)
 
     created: list[str] = []
     if t_faces:
@@ -1529,9 +1776,9 @@ def build_tree_meshes(raw_trees: Any, fallback_z: float = 0.0) -> list[str]:
             TREE_CANOPY_MATERIAL_NAME,
             base_color=(0.18, 0.30, 0.14, 1.0),
             roughness=0.90,
-            specular=0.08,
+            specular=0.06,
         )
-        _build_mesh_object(TREE_CANOPY_MESH_NAME, c_verts, c_faces, c_uvs, foliage_mat, smooth=False)
+        _build_mesh_object(TREE_CANOPY_MESH_NAME, c_verts, c_faces, c_uvs, foliage_mat, smooth=True)
         created.append(TREE_CANOPY_MESH_NAME)
 
     return created
@@ -1951,7 +2198,7 @@ def main(argv: list[str] | None = None) -> int:
     shoulder_obj = build_shoulder_mesh(
         points, rights, road_width, shoulder_width, roundabouts=roundabouts
     )
-    terrain_obj, terrain_mode = build_terrain_mesh(
+    terrain_obj, terrain_far_obj, terrain_mode = build_terrain_mesh(
         points,
         tangents_xy,
         rights,
@@ -2003,7 +2250,11 @@ def main(argv: list[str] | None = None) -> int:
 
     hook_result = export_kn5_hook(output_dir, slug, spec)
 
-    all_meshes = [road_obj.name, shoulder_obj.name, terrain_obj.name] + roundabout_meshes + scenery_meshes
+    all_meshes = [road_obj.name, shoulder_obj.name, terrain_obj.name]
+    if terrain_far_obj is not None:
+        all_meshes.append(terrain_far_obj.name)
+    all_meshes.extend(roundabout_meshes)
+    all_meshes.extend(scenery_meshes)
     info = {
         "slug": slug,
         "fbx_path": fbx_path.name,

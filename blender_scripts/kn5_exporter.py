@@ -76,30 +76,31 @@ def _std_mat_props(
 
 
 # Canonical material definitions matching generate_track.py material names.
+# Calibrated for realistic Assetto Corsa / CSP / Pure daytime exposure (avoid clipping).
 DEFAULT_MATERIALS: tuple[dict[str, Any], ...] = (
     {
         "name": "ROAD_asphalt",
         "shader": "ksPerPixel",
         "texture": "asphalt.png",
-        "properties": _std_mat_props(0.35, 0.55, 0.10, 18.0, 0.0),
+        "properties": _std_mat_props(0.20, 0.28, 0.06, 18.0, 0.0),
     },
     {
         "name": "ROAD_roundabout",
         "shader": "ksPerPixel",
         "texture": "asphalt_roundabout.png",
-        "properties": _std_mat_props(0.35, 0.55, 0.10, 18.0, 0.0),
+        "properties": _std_mat_props(0.20, 0.28, 0.06, 18.0, 0.0),
     },
     {
         "name": "GRASS_terrain",
         "shader": "ksPerPixel",
         "texture": "grass.png",
-        "properties": _std_mat_props(0.35, 0.50, 0.02, 10.0, 0.0),
+        "properties": _std_mat_props(0.18, 0.22, 0.01, 4.0, 0.0),
     },
     {
         "name": "KERB_roundabout",
         "shader": "ksPerPixel",
         "texture": "kerb.png",
-        "properties": _std_mat_props(0.40, 0.60, 0.08, 14.0, 0.0),
+        "properties": _std_mat_props(0.24, 0.34, 0.05, 12.0, 0.0),
     },
 )
 
@@ -108,61 +109,61 @@ OPTIONAL_MATERIALS: tuple[dict[str, Any], ...] = (
         "name": "GRASS_island",
         "shader": "ksPerPixel",
         "texture": "grass.png",
-        "properties": _std_mat_props(0.35, 0.52, 0.02, 10.0, 0.0),
+        "properties": _std_mat_props(0.18, 0.22, 0.01, 4.0, 0.0),
     },
     {
         "name": "GRAVEL_shoulder",
         "shader": "ksPerPixel",
         "texture": "gravel.png",
-        "properties": _std_mat_props(0.36, 0.54, 0.03, 10.0, 0.0),
+        "properties": _std_mat_props(0.19, 0.24, 0.02, 6.0, 0.0),
     },
     {
         "name": "WALL_guardrail",
         "shader": "ksPerPixel",
         "texture": "guardrail.png",
-        "properties": _std_mat_props(0.34, 0.56, 0.35, 36.0, 0.0),
+        "properties": _std_mat_props(0.20, 0.30, 0.22, 32.0, 0.0),
     },
     {
         "name": "BUILDING_wall",
         "shader": "ksPerPixel",
         "texture": "building_wall.png",
-        "properties": _std_mat_props(0.38, 0.62, 0.04, 12.0, 0.0),
+        "properties": _std_mat_props(0.22, 0.30, 0.03, 8.0, 0.0),
     },
     {
         "name": "BUILDING_roof",
         "shader": "ksPerPixel",
         "texture": "building_roof.png",
-        "properties": _std_mat_props(0.36, 0.55, 0.05, 12.0, 0.0),
+        "properties": _std_mat_props(0.20, 0.26, 0.04, 10.0, 0.0),
     },
     {
         "name": "TREE_bark",
         "shader": "ksPerPixel",
         "texture": "tree_bark.png",
-        "properties": _std_mat_props(0.32, 0.50, 0.02, 8.0, 0.0),
+        "properties": _std_mat_props(0.18, 0.24, 0.01, 4.0, 0.0),
     },
     {
         "name": "TREE_foliage",
         "shader": "ksPerPixel",
         "texture": "tree_foliage.png",
-        "properties": _std_mat_props(0.34, 0.52, 0.03, 10.0, 0.0),
+        "properties": _std_mat_props(0.18, 0.24, 0.01, 4.0, 0.0),
     },
     {
         "name": "SIGN_chevron",
         "shader": "ksPerPixel",
         "texture": "chevron.png",
-        "properties": _std_mat_props(0.45, 0.68, 0.16, 24.0, 0.05),
+        "properties": _std_mat_props(0.26, 0.38, 0.10, 20.0, 0.02),
     },
     {
         "name": "GANTRY_banner",
         "shader": "ksPerPixel",
         "texture": "gantry.png",
-        "properties": _std_mat_props(0.42, 0.64, 0.12, 18.0, 0.02),
+        "properties": _std_mat_props(0.24, 0.36, 0.08, 16.0, 0.01),
     },
     {
         "name": "LAMP_metal",
         "shader": "ksPerPixel",
         "texture": "lamp_metal.png",
-        "properties": _std_mat_props(0.30, 0.45, 0.28, 30.0, 0.0),
+        "properties": _std_mat_props(0.18, 0.26, 0.18, 28.0, 0.0),
     },
 )
 
@@ -418,39 +419,64 @@ def _generate_guardrail_png(size: int = 128) -> bytes:
 
 
 def _generate_building_wall_png(size: int = 256) -> bytes:
-    """Generate warm Spanish/Canarian stucco wall texture with subtle window grid."""
+    """Generate warm Canarian/Spanish cream-beige stucco wall with recessed windows, plinth & cornice."""
     rows: list[bytes] = []
     cell_x = 64
     cell_y = 64
     for y in range(size):
         row = bytearray(size * 3)
         ly = y % cell_y
-        in_win_y = 18 <= ly <= 44
-        in_floor_band = ly < 4 or ly >= cell_y - 2
+        in_cornice = y < 10
+        in_plinth = y >= size - 18
+        in_floor_band = ly < 4 or ly >= cell_y - 3
+        in_win_y = (16 <= ly <= 44) and not in_cornice and not in_plinth
+        in_sill_y = (45 <= ly <= 48) and not in_cornice and not in_plinth
         for x in range(size):
             lx = x % cell_x
             in_win_x = 18 <= lx <= 44
+            in_sill_x = 15 <= lx <= 47
             stucco = _tileable_value_noise(x, y, size, 16, seed=503) * 18.0 - 9.0
+            coarse = _tileable_value_noise(x, y, size, 32, seed=509) * 12.0 - 6.0
             fine = _hash2d(x, y, size, seed=521) * 8.0 - 4.0
-            if in_win_x and in_win_y:
-                # Subtle shutter/frame border + cool dark tinted glass.
-                if lx <= 20 or lx >= 42 or ly <= 20 or ly >= 42:
-                    r, g, b = 122.0 + fine, 108.0 + fine, 94.0 + fine
-                elif 30 <= lx <= 32 or 30 <= ly <= 32:
-                    r, g, b = 148.0, 140.0, 128.0
+
+            if in_plinth:
+                # Darker stone/concrete plinth band along base of facade.
+                stone = _tileable_value_noise(x, y, size, 8, seed=541) * 14.0 - 7.0
+                r = 132.0 + stone + fine
+                g = 122.0 + stone + fine
+                b = 108.0 + stone + fine
+            elif in_cornice:
+                # Subtle top cornice shadow band.
+                shade = -18.0 if y >= 7 else 6.0
+                r = 184.0 + shade + fine * 0.6
+                g = 168.0 + shade + fine * 0.6
+                b = 144.0 + shade + fine * 0.6
+            elif in_win_x and in_win_y:
+                # Darker recessed reveal, warm timber frame, and tinted glass reflection.
+                if lx <= 19 or ly <= 17:
+                    # Top/left deep recess shadow.
+                    r, g, b = 72.0 + fine * 0.5, 64.0 + fine * 0.5, 56.0 + fine * 0.5
+                elif lx <= 21 or lx >= 42 or ly <= 19 or ly >= 42:
+                    r, g, b = 108.0 + fine * 0.5, 92.0 + fine * 0.5, 76.0 + fine * 0.5
+                elif 30 <= lx <= 32 or 29 <= ly <= 31:
+                    r, g, b = 124.0, 114.0, 102.0
                 else:
-                    gloss = (1.0 - (ly - 20) / 24.0) * 28.0
-                    r = 46.0 + gloss * 0.6 + fine * 0.5
-                    g = 64.0 + gloss * 0.8 + fine * 0.5
-                    b = 84.0 + gloss + fine * 0.5
+                    gloss = (1.0 - (ly - 19) / 23.0) * 22.0
+                    r = 36.0 + gloss * 0.55 + fine * 0.4
+                    g = 48.0 + gloss * 0.72 + fine * 0.4
+                    b = 64.0 + gloss * 0.90 + fine * 0.4
+            elif in_sill_x and in_sill_y:
+                r = 168.0 + stucco * 0.4 + fine * 0.4
+                g = 154.0 + stucco * 0.4 + fine * 0.4
+                b = 134.0 + stucco * 0.4 + fine * 0.4
             elif in_floor_band:
-                r = 192.0 + stucco * 0.6
-                g = 180.0 + stucco * 0.6
-                b = 158.0 + stucco * 0.6
+                r = 176.0 + stucco * 0.5
+                g = 162.0 + stucco * 0.5
+                b = 140.0 + stucco * 0.5
             else:
-                r = 224.0 + stucco + fine
-                g = 208.0 + stucco * 0.92 + fine
-                b = 180.0 + stucco * 0.82 + fine
+                r = 212.0 + stucco + coarse * 0.6 + fine
+                g = 194.0 + stucco * 0.92 + coarse * 0.55 + fine
+                b = 164.0 + stucco * 0.82 + coarse * 0.5 + fine
             idx = x * 3
             row[idx] = _clamp_u8(r)
             row[idx + 1] = _clamp_u8(g)
@@ -460,26 +486,26 @@ def _generate_building_wall_png(size: int = 256) -> bytes:
 
 
 def _generate_building_roof_png(size: int = 256) -> bytes:
-    """Generate seamless terracotta roof tile texture."""
+    """Generate seamless muted Mediterranean terracotta roof tile texture."""
     rows: list[bytes] = []
     tile_w = 16
     tile_h = 32
-    two_pi = 2.0 * math.pi
     for y in range(size):
         row = bytearray(size * 3)
         ty_idx = y // tile_h
         ly = y % tile_h
-        overlap_shade = -28.0 if ly < 4 else (ly / float(tile_h)) * 12.0
+        overlap_shade = -24.0 if ly < 4 else (ly / float(tile_h)) * 10.0
         for x in range(size):
             sx = (x + (ty_idx % 2) * (tile_w // 2)) % size
             tx_idx = sx // tile_w
             lx = sx % tile_w
-            arch = math.sin((lx / float(tile_w)) * math.pi) * 26.0 - 10.0
-            tile_var = (_hash2d(tx_idx, ty_idx, 32, seed=607) - 0.5) * 30.0
-            grain = _hash2d(x, y, size, seed=619) * 10.0 - 5.0
-            r = 168.0 + arch + overlap_shade + tile_var + grain
-            g = 86.0 + arch * 0.55 + overlap_shade * 0.65 + tile_var * 0.55 + grain * 0.6
-            b = 58.0 + arch * 0.35 + overlap_shade * 0.45 + tile_var * 0.35 + grain * 0.5
+            arch = math.sin((lx / float(tile_w)) * math.pi) * 20.0 - 8.0
+            tile_var = (_hash2d(tx_idx, ty_idx, 32, seed=607) - 0.5) * 24.0
+            weather = _tileable_value_noise(x, y, size, 16, seed=613) * 14.0 - 7.0
+            grain = _hash2d(x, y, size, seed=619) * 8.0 - 4.0
+            r = 146.0 + arch + overlap_shade + tile_var + weather + grain
+            g = 82.0 + arch * 0.55 + overlap_shade * 0.65 + tile_var * 0.55 + weather * 0.6 + grain * 0.6
+            b = 60.0 + arch * 0.35 + overlap_shade * 0.45 + tile_var * 0.35 + weather * 0.5 + grain * 0.5
             idx = x * 3
             row[idx] = _clamp_u8(r)
             row[idx + 1] = _clamp_u8(g)
@@ -914,7 +940,8 @@ def _extract_mesh_chunks(
                 if uv_data is not None:
                     uv_raw = uv_data[l_idx].uv
                     u = float(uv_raw[0]) if math.isfinite(uv_raw[0]) else 0.0
-                    v = float(-uv_raw[1]) if math.isfinite(uv_raw[1]) else 0.0
+                    # DirectX top-down V flip: Blender v=1 (North) -> 0.0 (top), v=0 (South) -> 1.0 (bottom).
+                    v = float(1.0 - uv_raw[1]) if math.isfinite(uv_raw[1]) else 0.0
                 else:
                     u, v = 0.0, 0.0
 
@@ -1301,10 +1328,12 @@ def validate_kn5_file(path: str | Path) -> dict[str, Any]:
         (depth_mode,) = reader.read_unpack("<i")
         (prop_count,) = reader.read_unpack("<I")
         props: list[str] = []
+        prop_values: dict[str, float] = {}
         for _ in range(prop_count):
             prop_name = reader.read_string()
-            reader.read_unpack("<10f")  # valueA (1) + valueB (2) + valueC (3) + valueD (4)
+            vals = reader.read_unpack("<10f")  # valueA (1) + valueB (2) + valueC (3) + valueD (4)
             props.append(prop_name)
+            prop_values[prop_name] = float(vals[0])
         (mapping_count,) = reader.read_unpack("<I")
         mappings: list[dict[str, Any]] = []
         for _ in range(mapping_count):
@@ -1325,6 +1354,7 @@ def validate_kn5_file(path: str | Path) -> dict[str, Any]:
                 "alpha_tested": bool(alpha_tested),
                 "depth_mode": depth_mode,
                 "properties": props,
+                "property_values": prop_values,
                 "mappings": mappings,
             }
         )
