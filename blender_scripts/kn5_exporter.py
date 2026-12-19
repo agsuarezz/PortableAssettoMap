@@ -46,55 +46,123 @@ DEFAULT_TEXTURES: tuple[str, ...] = (
     "kerb.png",
 )
 
+SCENERY_TEXTURES: tuple[str, ...] = (
+    "gravel.png",
+    "guardrail.png",
+    "building_wall.png",
+    "building_roof.png",
+    "tree_bark.png",
+    "tree_foliage.png",
+    "chevron.png",
+    "gantry.png",
+    "lamp_metal.png",
+)
+
+
+def _std_mat_props(
+    ambient: float = 0.35,
+    diffuse: float = 0.55,
+    specular: float = 0.08,
+    spec_exp: float = 14.0,
+    emissive: float = 0.0,
+) -> tuple[Any, ...]:
+    return (
+        ("ksAmbient", ambient, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
+        ("ksDiffuse", diffuse, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
+        ("ksSpecular", specular, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
+        ("ksSpecularEXP", spec_exp, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
+        ("ksEmissive", emissive, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
+    )
+
+
 # Canonical material definitions matching generate_track.py material names.
 DEFAULT_MATERIALS: tuple[dict[str, Any], ...] = (
     {
         "name": "ROAD_asphalt",
         "shader": "ksPerPixel",
         "texture": "asphalt.png",
-        "properties": (
-            ("ksAmbient", 0.35, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksDiffuse", 0.55, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksSpecular", 0.10, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksSpecularEXP", 18.0, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksEmissive", 0.0, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-        ),
+        "properties": _std_mat_props(0.35, 0.55, 0.10, 18.0, 0.0),
     },
     {
         "name": "ROAD_roundabout",
         "shader": "ksPerPixel",
         "texture": "asphalt_roundabout.png",
-        "properties": (
-            ("ksAmbient", 0.35, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksDiffuse", 0.55, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksSpecular", 0.10, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksSpecularEXP", 18.0, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksEmissive", 0.0, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-        ),
+        "properties": _std_mat_props(0.35, 0.55, 0.10, 18.0, 0.0),
     },
     {
         "name": "GRASS_terrain",
         "shader": "ksPerPixel",
         "texture": "grass.png",
-        "properties": (
-            ("ksAmbient", 0.35, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksDiffuse", 0.50, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksSpecular", 0.02, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksSpecularEXP", 10.0, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksEmissive", 0.0, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-        ),
+        "properties": _std_mat_props(0.35, 0.50, 0.02, 10.0, 0.0),
     },
     {
         "name": "KERB_roundabout",
         "shader": "ksPerPixel",
         "texture": "kerb.png",
-        "properties": (
-            ("ksAmbient", 0.40, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksDiffuse", 0.60, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksSpecular", 0.08, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksSpecularEXP", 14.0, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-            ("ksEmissive", 0.0, (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
-        ),
+        "properties": _std_mat_props(0.40, 0.60, 0.08, 14.0, 0.0),
+    },
+)
+
+OPTIONAL_MATERIALS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "GRASS_island",
+        "shader": "ksPerPixel",
+        "texture": "grass.png",
+        "properties": _std_mat_props(0.35, 0.52, 0.02, 10.0, 0.0),
+    },
+    {
+        "name": "GRAVEL_shoulder",
+        "shader": "ksPerPixel",
+        "texture": "gravel.png",
+        "properties": _std_mat_props(0.36, 0.54, 0.03, 10.0, 0.0),
+    },
+    {
+        "name": "WALL_guardrail",
+        "shader": "ksPerPixel",
+        "texture": "guardrail.png",
+        "properties": _std_mat_props(0.34, 0.56, 0.35, 36.0, 0.0),
+    },
+    {
+        "name": "BUILDING_wall",
+        "shader": "ksPerPixel",
+        "texture": "building_wall.png",
+        "properties": _std_mat_props(0.38, 0.62, 0.04, 12.0, 0.0),
+    },
+    {
+        "name": "BUILDING_roof",
+        "shader": "ksPerPixel",
+        "texture": "building_roof.png",
+        "properties": _std_mat_props(0.36, 0.55, 0.05, 12.0, 0.0),
+    },
+    {
+        "name": "TREE_bark",
+        "shader": "ksPerPixel",
+        "texture": "tree_bark.png",
+        "properties": _std_mat_props(0.32, 0.50, 0.02, 8.0, 0.0),
+    },
+    {
+        "name": "TREE_foliage",
+        "shader": "ksPerPixel",
+        "texture": "tree_foliage.png",
+        "properties": _std_mat_props(0.34, 0.52, 0.03, 10.0, 0.0),
+    },
+    {
+        "name": "SIGN_chevron",
+        "shader": "ksPerPixel",
+        "texture": "chevron.png",
+        "properties": _std_mat_props(0.45, 0.68, 0.16, 24.0, 0.05),
+    },
+    {
+        "name": "GANTRY_banner",
+        "shader": "ksPerPixel",
+        "texture": "gantry.png",
+        "properties": _std_mat_props(0.42, 0.64, 0.12, 18.0, 0.02),
+    },
+    {
+        "name": "LAMP_metal",
+        "shader": "ksPerPixel",
+        "texture": "lamp_metal.png",
+        "properties": _std_mat_props(0.30, 0.45, 0.28, 30.0, 0.0),
     },
 )
 
@@ -162,44 +230,73 @@ def _encode_png_rgb(width: int, height: int, rows: list[bytes]) -> bytes:
     return PNG_MAGIC + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", compressed) + _chunk(b"IEND", b"")
 
 
-def _generate_asphalt_png(size: int = 256, with_centerline: bool = True) -> bytes:
-    """Generate seamless tileable dark asphalt PNG with edge lines and optional dashes."""
+def _generate_asphalt_png(size: int = 512, with_centerline: bool = True) -> bytes:
+    """Generate seamless tileable dark asphalt PNG with aggregate grain, wear lanes, and markings."""
     rows: list[bytes] = []
+    scale = size / 256.0
+    lane_l = 0.285 * size
+    lane_r = 0.715 * size
+    lane_w = 24.0 * scale
+    dash_period = max(int(round(32 * scale)), 8)
+
+    # Double white side line bands (relative to size).
+    outer_l0 = int(round(6 * scale))
+    outer_l1 = int(round(10 * scale))
+    inner_l0 = int(round(13 * scale))
+    inner_l1 = int(round(17 * scale))
+    outer_r0 = size - 1 - outer_l1
+    outer_r1 = size - 1 - outer_l0
+    inner_r0 = size - 1 - inner_l1
+    inner_r1 = size - 1 - inner_l0
+
+    center_half = max(int(round(3 * scale)), 2)
+    mid = size // 2
+    macro_cell = max(int(round(32 * scale)), 8)
+    micro_cell = max(int(round(8 * scale)), 2)
+
     for y in range(size):
         row = bytearray(size * 3)
-        dash_on = ((y // 32) % 2) == 0 if with_centerline else False
+        dash_on = ((y // dash_period) % 2) == 0 if with_centerline else False
         for x in range(size):
             grain = _hash2d(x, y, size, seed=11) * 18.0 - 9.0
-            macro = _tileable_value_noise(x, y, size, 32, seed=23) * 14.0 - 7.0
-            micro = _tileable_value_noise(x, y, size, 8, seed=37) * 10.0 - 5.0
+            agg = _hash2d(x, y, size, seed=17)
+            agg_boost = 16.0 if agg > 0.94 else (-10.0 if agg < 0.06 else 0.0)
+            macro = _tileable_value_noise(x, y, size, macro_cell, seed=23) * 14.0 - 7.0
+            micro = _tileable_value_noise(x, y, size, micro_cell, seed=37) * 10.0 - 5.0
 
             # Subtle darker tire-track wear lanes on straight roads.
             lane_darken = 0.0
             if with_centerline:
-                d_left = abs(x - 74)
-                d_right = abs(x - 182)
-                if d_left < 22:
-                    lane_darken = max(lane_darken, (1.0 - d_left / 22.0) * 10.0)
-                if d_right < 22:
-                    lane_darken = max(lane_darken, (1.0 - d_right / 22.0) * 10.0)
+                d_left = abs(x - lane_l)
+                d_right = abs(x - lane_r)
+                if d_left < lane_w:
+                    lane_darken = max(lane_darken, (1.0 - d_left / lane_w) * 11.5)
+                if d_right < lane_w:
+                    lane_darken = max(lane_darken, (1.0 - d_right / lane_w) * 11.5)
 
-            base = 54.0 + grain + macro + micro - lane_darken
+            base = 52.0 + grain + agg_boost + macro + micro - lane_darken
             r = base
             g = base + 1.0
             b = base + 3.0
 
-            # Crisp white edge lines.
-            if (8 <= x <= 14) or (size - 15 <= x <= size - 9):
+            # Crisp double white side lines.
+            on_edge_line = (
+                (outer_l0 <= x <= outer_l1)
+                or (inner_l0 <= x <= inner_l1)
+                or (outer_r0 <= x <= outer_r1)
+                or (inner_r0 <= x <= inner_r1)
+            )
+            if on_edge_line:
                 paint_noise = _hash2d(x, y, size, seed=53) * 14.0
-                r = 228.0 - paint_noise
-                g = 228.0 - paint_noise
-                b = 224.0 - paint_noise
-            # Dashed white centerline.
-            elif with_centerline and dash_on and (size // 2 - 3 <= x <= size // 2 + 2):
-                paint_noise = _hash2d(x, y, size, seed=71) * 16.0
                 r = 232.0 - paint_noise
-                g = 230.0 - paint_noise
-                b = 222.0 - paint_noise
+                g = 232.0 - paint_noise
+                b = 228.0 - paint_noise
+            # Dashed white centerline.
+            elif with_centerline and dash_on and (mid - center_half <= x <= mid + center_half - 1):
+                paint_noise = _hash2d(x, y, size, seed=71) * 16.0
+                r = 236.0 - paint_noise
+                g = 234.0 - paint_noise
+                b = 224.0 - paint_noise
 
             idx = x * 3
             row[idx] = _clamp_u8(r)
@@ -276,13 +373,282 @@ def _generate_kerb_png(size: int = 256) -> bytes:
     return _encode_png_rgb(size, size, rows)
 
 
+def _generate_gravel_png(size: int = 256) -> bytes:
+    """Generate seamless earthy gravel/dirt shoulder texture."""
+    rows: list[bytes] = []
+    for y in range(size):
+        row = bytearray(size * 3)
+        for x in range(size):
+            n_coarse = _tileable_value_noise(x, y, size, 32, seed=307)
+            n_mid = _tileable_value_noise(x, y, size, 8, seed=313)
+            pebble = _hash2d(x, y, size, seed=331)
+            speck = 26.0 if pebble > 0.90 else (-20.0 if pebble < 0.08 else (pebble - 0.5) * 20.0)
+            base = 0.55 * n_coarse + 0.45 * n_mid
+            r = 104.0 + base * 48.0 + speck
+            g = 92.0 + base * 42.0 + speck * 0.92
+            b = 74.0 + base * 32.0 + speck * 0.80
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_guardrail_png(size: int = 128) -> bytes:
+    """Generate seamless galvanized corrugated W-beam steel guardrail texture."""
+    rows: list[bytes] = []
+    two_pi = 2.0 * math.pi
+    for y in range(size):
+        row = bytearray(size * 3)
+        # Double-wave W-beam vertical shading profile.
+        v_norm = y / float(size)
+        wave = math.sin(v_norm * two_pi * 2.0) * 32.0
+        edge_darken = -28.0 if (y < 6 or y >= size - 6) else 0.0
+        for x in range(size):
+            streak = _tileable_value_noise(x, y, size, 16, seed=401) * 16.0 - 8.0
+            grain = _hash2d(x, y, size, seed=409) * 12.0 - 6.0
+            base = 166.0 + wave + edge_darken + streak + grain
+            idx = x * 3
+            row[idx] = _clamp_u8(base - 2.0)
+            row[idx + 1] = _clamp_u8(base + 1.0)
+            row[idx + 2] = _clamp_u8(base + 6.0)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_building_wall_png(size: int = 256) -> bytes:
+    """Generate warm Spanish/Canarian stucco wall texture with subtle window grid."""
+    rows: list[bytes] = []
+    cell_x = 64
+    cell_y = 64
+    for y in range(size):
+        row = bytearray(size * 3)
+        ly = y % cell_y
+        in_win_y = 18 <= ly <= 44
+        in_floor_band = ly < 4 or ly >= cell_y - 2
+        for x in range(size):
+            lx = x % cell_x
+            in_win_x = 18 <= lx <= 44
+            stucco = _tileable_value_noise(x, y, size, 16, seed=503) * 18.0 - 9.0
+            fine = _hash2d(x, y, size, seed=521) * 8.0 - 4.0
+            if in_win_x and in_win_y:
+                # Subtle shutter/frame border + cool dark tinted glass.
+                if lx <= 20 or lx >= 42 or ly <= 20 or ly >= 42:
+                    r, g, b = 122.0 + fine, 108.0 + fine, 94.0 + fine
+                elif 30 <= lx <= 32 or 30 <= ly <= 32:
+                    r, g, b = 148.0, 140.0, 128.0
+                else:
+                    gloss = (1.0 - (ly - 20) / 24.0) * 28.0
+                    r = 46.0 + gloss * 0.6 + fine * 0.5
+                    g = 64.0 + gloss * 0.8 + fine * 0.5
+                    b = 84.0 + gloss + fine * 0.5
+            elif in_floor_band:
+                r = 192.0 + stucco * 0.6
+                g = 180.0 + stucco * 0.6
+                b = 158.0 + stucco * 0.6
+            else:
+                r = 224.0 + stucco + fine
+                g = 208.0 + stucco * 0.92 + fine
+                b = 180.0 + stucco * 0.82 + fine
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_building_roof_png(size: int = 256) -> bytes:
+    """Generate seamless terracotta roof tile texture."""
+    rows: list[bytes] = []
+    tile_w = 16
+    tile_h = 32
+    two_pi = 2.0 * math.pi
+    for y in range(size):
+        row = bytearray(size * 3)
+        ty_idx = y // tile_h
+        ly = y % tile_h
+        overlap_shade = -28.0 if ly < 4 else (ly / float(tile_h)) * 12.0
+        for x in range(size):
+            sx = (x + (ty_idx % 2) * (tile_w // 2)) % size
+            tx_idx = sx // tile_w
+            lx = sx % tile_w
+            arch = math.sin((lx / float(tile_w)) * math.pi) * 26.0 - 10.0
+            tile_var = (_hash2d(tx_idx, ty_idx, 32, seed=607) - 0.5) * 30.0
+            grain = _hash2d(x, y, size, seed=619) * 10.0 - 5.0
+            r = 168.0 + arch + overlap_shade + tile_var + grain
+            g = 86.0 + arch * 0.55 + overlap_shade * 0.65 + tile_var * 0.55 + grain * 0.6
+            b = 58.0 + arch * 0.35 + overlap_shade * 0.45 + tile_var * 0.35 + grain * 0.5
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_tree_bark_png(size: int = 128) -> bytes:
+    """Generate seamless vertical furrowed tree bark texture."""
+    rows: list[bytes] = []
+    for y in range(size):
+        row = bytearray(size * 3)
+        for x in range(size):
+            ridge = _tileable_value_noise(x * 3, y // 2, size, 16, seed=701)
+            fissure = math.sin((x / float(size)) * 2.0 * math.pi * 10.0 + ridge * 3.0) * 14.0
+            grain = _hash2d(x, y, size, seed=719) * 12.0 - 6.0
+            r = 82.0 + ridge * 28.0 + fissure + grain
+            g = 62.0 + ridge * 22.0 + fissure * 0.78 + grain * 0.8
+            b = 46.0 + ridge * 16.0 + fissure * 0.58 + grain * 0.6
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_tree_foliage_png(size: int = 256) -> bytes:
+    """Generate rich Mediterranean olive/pine foliage texture."""
+    rows: list[bytes] = []
+    for y in range(size):
+        row = bytearray(size * 3)
+        for x in range(size):
+            n_big = _tileable_value_noise(x, y, size, 32, seed=809)
+            n_med = _tileable_value_noise(x, y, size, 8, seed=823)
+            leaf = _hash2d(x, y, size, seed=853)
+            dapple = 22.0 if leaf > 0.85 else (-20.0 if leaf < 0.14 else 0.0)
+            blend = 0.45 * n_big + 0.55 * n_med
+            r = 44.0 + blend * 44.0 + dapple * 0.6
+            g = 72.0 + blend * 56.0 + dapple * 0.9
+            b = 34.0 + blend * 28.0 + dapple * 0.45
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_chevron_png(size: int = 128) -> bytes:
+    """Generate high-contrast black and yellow right-pointing warning chevron sign texture."""
+    rows: list[bytes] = []
+    half_h = size * 0.5
+    period = size * 0.5
+    for y in range(size):
+        row = bytearray(size * 3)
+        dy = abs(y - half_h)
+        is_border = y < 5 or y >= size - 5
+        for x in range(size):
+            edge_x = x < 5 or x >= size - 5
+            if is_border or edge_x:
+                r, g, b = 26.0, 26.0, 28.0
+            else:
+                # Arrow apex pointing toward +X (right); UV flipped for left curves.
+                shifted = (x + dy * 0.85) % period
+                is_yellow = shifted < (period * 0.52)
+                grain = _hash2d(x, y, size, seed=907) * 8.0 - 4.0
+                if is_yellow:
+                    r = 244.0 + grain
+                    g = 198.0 + grain
+                    b = 20.0 + grain * 0.5
+                else:
+                    r = 22.0 + grain
+                    g = 22.0 + grain
+                    b = 24.0 + grain
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_gantry_png(width: int = 256, height: int = 64) -> bytes:
+    """Generate motorsport checkered overhead start/finish gantry banner texture."""
+    rows: list[bytes] = []
+    sq = 16
+    for y in range(height):
+        row = bytearray(width * 3)
+        in_stripe = y < 6 or y >= height - 6
+        for x in range(width):
+            grain = _hash2d(x, y, width, seed=941) * 8.0 - 4.0
+            if in_stripe:
+                r, g, b = 216.0 + grain, 36.0 + grain * 0.4, 34.0 + grain * 0.4
+            elif 64 <= x < width - 64 and 14 <= y < height - 14:
+                # Clean dark center motorsport header block with subtle accent border.
+                if y == 14 or y == height - 15 or x == 64 or x == width - 65:
+                    r, g, b = 238.0, 238.0, 232.0
+                else:
+                    r, g, b = 22.0 + grain, 28.0 + grain, 38.0 + grain
+            else:
+                cell = ((x // sq) + (y // sq)) % 2
+                if cell == 0:
+                    r, g, b = 238.0 + grain, 238.0 + grain, 234.0 + grain
+                else:
+                    r, g, b = 20.0 + grain, 22.0 + grain, 26.0 + grain
+            idx = x * 3
+            row[idx] = _clamp_u8(r)
+            row[idx + 1] = _clamp_u8(g)
+            row[idx + 2] = _clamp_u8(b)
+        rows.append(bytes(row))
+    return _encode_png_rgb(width, height, rows)
+
+
+def _generate_lamp_metal_png(size: int = 64) -> bytes:
+    """Generate dark slate galvanized pole metal texture."""
+    rows: list[bytes] = []
+    for y in range(size):
+        row = bytearray(size * 3)
+        for x in range(size):
+            brush = _tileable_value_noise(x, y, size, 8, seed=977) * 14.0 - 7.0
+            speck = _hash2d(x, y, size, seed=991) * 8.0 - 4.0
+            base = 64.0 + brush + speck
+            idx = x * 3
+            row[idx] = _clamp_u8(base - 2.0)
+            row[idx + 1] = _clamp_u8(base + 2.0)
+            row[idx + 2] = _clamp_u8(base + 8.0)
+        rows.append(bytes(row))
+    return _encode_png_rgb(size, size, rows)
+
+
+def _generate_texture_by_name(tex_name: str, base_size: int = 256) -> bytes:
+    if tex_name == "asphalt.png":
+        return _generate_asphalt_png(size=512 if base_size == 256 else base_size, with_centerline=True)
+    if tex_name == "asphalt_roundabout.png":
+        return _generate_asphalt_png(size=base_size, with_centerline=False)
+    if tex_name == "grass.png":
+        return _generate_grass_png(size=base_size)
+    if tex_name == "kerb.png":
+        return _generate_kerb_png(size=base_size)
+    if tex_name == "gravel.png":
+        return _generate_gravel_png(size=256)
+    if tex_name == "guardrail.png":
+        return _generate_guardrail_png(size=128)
+    if tex_name == "building_wall.png":
+        return _generate_building_wall_png(size=256)
+    if tex_name == "building_roof.png":
+        return _generate_building_roof_png(size=256)
+    if tex_name == "tree_bark.png":
+        return _generate_tree_bark_png(size=128)
+    if tex_name == "tree_foliage.png":
+        return _generate_tree_foliage_png(size=256)
+    if tex_name == "chevron.png":
+        return _generate_chevron_png(size=128)
+    if tex_name == "gantry.png":
+        return _generate_gantry_png(width=256, height=64)
+    if tex_name == "lamp_metal.png":
+        return _generate_lamp_metal_png(size=64)
+    raise ValueError(f"Unknown procedural texture name: {tex_name}")
+
+
 def generate_default_textures(size: int = 256) -> dict[str, bytes]:
-    """Generate all procedural PNG texture blobs keyed by KN5 texture filename."""
+    """Generate the 4 base procedural PNG texture blobs keyed by KN5 texture filename."""
     return {
-        "asphalt.png": _generate_asphalt_png(size=size, with_centerline=True),
-        "asphalt_roundabout.png": _generate_asphalt_png(size=size, with_centerline=False),
-        "grass.png": _generate_grass_png(size=size),
-        "kerb.png": _generate_kerb_png(size=size),
+        "asphalt.png": _generate_texture_by_name("asphalt.png", base_size=size),
+        "asphalt_roundabout.png": _generate_texture_by_name("asphalt_roundabout.png", base_size=size),
+        "grass.png": _generate_texture_by_name("grass.png", base_size=size),
+        "kerb.png": _generate_texture_by_name("kerb.png", base_size=size),
     }
 
 
@@ -371,13 +737,65 @@ def _resolve_material_index(obj: Any, mat_index_by_name: dict[str, int]) -> int:
         if mat is not None and mat.name in mat_index_by_name:
             return mat_index_by_name[mat.name]
     name_upper = obj.name.upper()
-    if "KERB" in name_upper and "KERB_roundabout" in mat_index_by_name:
-        return mat_index_by_name["KERB_roundabout"]
-    if "GRASS" in name_upper and "GRASS_terrain" in mat_index_by_name:
-        return mat_index_by_name["GRASS_terrain"]
-    if "ROUNDABOUT" in name_upper and "ROAD_roundabout" in mat_index_by_name:
-        return mat_index_by_name["ROAD_roundabout"]
+    fallback_rules = (
+        ("GRAVEL", "GRAVEL_shoulder"),
+        ("GUARDRAIL", "WALL_guardrail"),
+        ("BUILDING", "BUILDING_wall"),
+        ("ROOF", "BUILDING_roof"),
+        ("TRUNK", "TREE_bark"),
+        ("BARK", "TREE_bark"),
+        ("CANOP", "TREE_foliage"),
+        ("FOLIAGE", "TREE_foliage"),
+        ("CHEVRON", "SIGN_chevron"),
+        ("SIGN", "SIGN_chevron"),
+        ("GANTRY_POST", "LAMP_metal"),
+        ("GANTRY", "GANTRY_banner"),
+        ("LAMP", "LAMP_metal"),
+        ("KERB", "KERB_roundabout"),
+        ("GRASS_ISLAND", "GRASS_island"),
+        ("GRASS", "GRASS_terrain"),
+        ("ROUNDABOUT", "ROAD_roundabout"),
+    )
+    for token, mat_name in fallback_rules:
+        if token in name_upper and mat_name in mat_index_by_name:
+            return mat_index_by_name[mat_name]
     return 0
+
+
+def _collect_required_material_names(mesh_objects: list[Any]) -> set[str]:
+    """Determine which optional scenery materials are actually referenced by scene meshes."""
+    known_optional = {mat["name"] for mat in OPTIONAL_MATERIALS}
+    needed: set[str] = set()
+    for obj in mesh_objects:
+        matched = False
+        if obj.data is not None and len(obj.data.materials) > 0:
+            mat = obj.data.materials[0]
+            if mat is not None and mat.name in known_optional:
+                needed.add(mat.name)
+                matched = True
+        if matched:
+            continue
+        name_upper = obj.name.upper()
+        for token, mat_name in (
+            ("GRAVEL", "GRAVEL_shoulder"),
+            ("GUARDRAIL", "WALL_guardrail"),
+            ("ROOF", "BUILDING_roof"),
+            ("BUILDING", "BUILDING_wall"),
+            ("TRUNK", "TREE_bark"),
+            ("BARK", "TREE_bark"),
+            ("CANOP", "TREE_foliage"),
+            ("FOLIAGE", "TREE_foliage"),
+            ("CHEVRON", "SIGN_chevron"),
+            ("SIGN", "SIGN_chevron"),
+            ("GANTRY_POST", "LAMP_metal"),
+            ("GANTRY", "GANTRY_banner"),
+            ("LAMP", "LAMP_metal"),
+            ("GRASS_ISLAND", "GRASS_island"),
+        ):
+            if token in name_upper:
+                needed.add(mat_name)
+                break
+    return needed
 
 
 def _compute_bounding_sphere(vertices: list[tuple[float, ...]]) -> tuple[float, float, float, float]:
@@ -608,10 +1026,20 @@ def _serialize_mesh_node(buf: bytearray, name: str, chunk: dict[str, Any]) -> No
 # ---------------------------------------------------------------------------
 
 
-def export_scene_to_kn5(output_path: str | Path, scene: Any = None) -> dict[str, Any]:
+def export_scene_to_kn5(
+    output_path: str | Path,
+    scene: Any = None,
+    external_textures: dict[str, Path | str] | None = None,
+) -> dict[str, Any]:
     """Export the Blender scene directly into a valid Assetto Corsa KN5 v5 file.
 
-    Returns a summary dictionary with exported metadata.
+    Always embeds the 4 base textures (asphalt.png at 512x512, asphalt_roundabout.png,
+    grass.png, kerb.png). Procedural scenery textures/materials are included when
+    referenced by meshes in the scene. Valid external PNG textures passed via
+    ``external_textures`` are embedded verbatim; if ``terrain_ortho.png`` is present,
+    ``GRASS_terrain`` points its ``txDiffuse`` mapping to ``terrain_ortho.png``.
+
+    Returns a summary dictionary with exported metadata including ``ortho_embedded``.
     """
     if not _HAS_BLENDER:
         raise RuntimeError("export_scene_to_kn5 requires Blender (bpy/bmesh/mathutils).")
@@ -622,10 +1050,6 @@ def export_scene_to_kn5(output_path: str | Path, scene: Any = None) -> dict[str,
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    textures = generate_default_textures(size=256)
-    materials = list(DEFAULT_MATERIALS)
-    mat_index_by_name = {mat["name"]: idx for idx, mat in enumerate(materials)}
-
     mesh_objects = [
         obj for obj in scene.objects if obj.type == "MESH" and obj.data is not None and len(obj.data.polygons) > 0
     ]
@@ -635,6 +1059,47 @@ def export_scene_to_kn5(output_path: str | Path, scene: Any = None) -> dict[str,
     mesh_objects.sort(key=lambda o: o.name)
     empty_objects.sort(key=lambda o: o.name)
 
+    # Always keep the 4 base textures and 4 base materials.
+    textures: dict[str, bytes] = generate_default_textures(size=256)
+    texture_order: list[str] = list(DEFAULT_TEXTURES)
+
+    materials: list[dict[str, Any]] = [dict(mat) for mat in DEFAULT_MATERIALS]
+    needed_optional = _collect_required_material_names(mesh_objects)
+    for opt_mat in OPTIONAL_MATERIALS:
+        if opt_mat["name"] in needed_optional:
+            mat_copy = dict(opt_mat)
+            materials.append(mat_copy)
+            tex_name = mat_copy["texture"]
+            if tex_name not in textures:
+                textures[tex_name] = _generate_texture_by_name(tex_name)
+                texture_order.append(tex_name)
+
+    # Embed valid external PNG textures (e.g., real IGN PNOA / Esri terrain orthophoto).
+    ortho_embedded = False
+    if external_textures:
+        for tex_name, tex_path in external_textures.items():
+            if not tex_name or tex_path is None:
+                continue
+            ext_file = Path(tex_path)
+            if not ext_file.is_file():
+                continue
+            raw_bytes = ext_file.read_bytes()
+            if not raw_bytes.startswith(PNG_MAGIC) or b"IEND" not in raw_bytes:
+                continue
+            textures[tex_name] = raw_bytes
+            if tex_name not in texture_order:
+                texture_order.append(tex_name)
+            if tex_name == "terrain_ortho.png":
+                ortho_embedded = True
+
+    if ortho_embedded:
+        for mat in materials:
+            if mat["name"] == "GRASS_terrain":
+                mat["texture"] = "terrain_ortho.png"
+                break
+
+    mat_index_by_name = {mat["name"]: idx for idx, mat in enumerate(materials)}
+
     buf = bytearray()
 
     # 1. Header
@@ -642,8 +1107,8 @@ def export_scene_to_kn5(output_path: str | Path, scene: Any = None) -> dict[str,
     buf.extend(struct.pack("<I", KN5_VERSION))
 
     # 2. Textures Block
-    buf.extend(struct.pack("<i", len(textures)))
-    for tex_name in DEFAULT_TEXTURES:
+    buf.extend(struct.pack("<i", len(texture_order)))
+    for tex_name in texture_order:
         png_bytes = textures[tex_name]
         buf.extend(struct.pack("<i", 1))  # is_active
         buf.extend(_pack_string(tex_name))
@@ -717,12 +1182,13 @@ def export_scene_to_kn5(output_path: str | Path, scene: Any = None) -> dict[str,
     return {
         "kn5_path": str(out_path),
         "size_bytes": size_bytes,
-        "texture_count": len(textures),
+        "texture_count": len(texture_order),
         "material_count": len(materials),
         "mesh_count": len(exported_mesh_names),
         "empty_count": len(exported_empty_names),
         "meshes": exported_mesh_names,
         "empties": exported_empty_names,
+        "ortho_embedded": ortho_embedded,
     }
 
 

@@ -23,13 +23,37 @@ import bpy
 from mathutils import Vector
 
 ROAD_MESH_NAME = "1ROAD_asphalt"
+SHOULDER_MESH_NAME = "1GRAVEL_shoulder"
 TERRAIN_MESH_NAME = "1GRASS_terrain"
+GUARDRAIL_MESH_NAME = "1WALL_guardrail"
+BUILDING_WALL_MESH_NAME = "1WALL_buildings"
+BUILDING_ROOF_MESH_NAME = "ROOF_buildings"
+TREE_TRUNK_MESH_NAME = "TREE_trunks"
+TREE_CANOPY_MESH_NAME = "TREE_canopies"
+CHEVRON_MESH_NAME = "SIGN_chevrons"
+LAMP_MESH_NAME = "LAMP_posts"
+GANTRY_START_MESH_NAME = "GANTRY_start"
+GANTRY_FINISH_MESH_NAME = "GANTRY_finish"
+GANTRY_POSTS_MESH_NAME = "GANTRY_posts"
+
 ROAD_MATERIAL_NAME = "ROAD_asphalt"
 ROAD_ROUNDABOUT_MATERIAL_NAME = "ROAD_roundabout"
 TERRAIN_MATERIAL_NAME = "GRASS_terrain"
+GRASS_ISLAND_MATERIAL_NAME = "GRASS_island"
 KERB_MATERIAL_NAME = "KERB_roundabout"
+GRAVEL_MATERIAL_NAME = "GRAVEL_shoulder"
+GUARDRAIL_MATERIAL_NAME = "WALL_guardrail"
+BUILDING_WALL_MATERIAL_NAME = "BUILDING_wall"
+BUILDING_ROOF_MATERIAL_NAME = "BUILDING_roof"
+TREE_TRUNK_MATERIAL_NAME = "TREE_bark"
+TREE_CANOPY_MATERIAL_NAME = "TREE_foliage"
+CHEVRON_MATERIAL_NAME = "SIGN_chevron"
+LAMP_MATERIAL_NAME = "LAMP_metal"
+GANTRY_MATERIAL_NAME = "GANTRY_banner"
+
 EMPTY_HEIGHT_ABOVE_ROAD = 0.8
 ROUNDABOUT_SEGMENTS = 48
+CORRIDOR_MASK_RADIUS_M = 160.0
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -238,18 +262,20 @@ def create_principled_material(
 def _build_mesh_object(
     name: str,
     vertices: list[tuple[float, float, float]],
-    faces: list[tuple[int, int, int, int]],
+    faces: list[tuple[int, ...]],
     uv_per_vertex: list[tuple[float, float]],
     material: bpy.types.Material,
+    smooth: bool = True,
 ) -> bpy.types.Object:
-    """Create a smooth-shaded mesh object with a repeatable UVMap and material."""
+    """Create a mesh object with a repeatable UVMap and material."""
     mesh = bpy.data.meshes.new(name=name)
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
 
     # Smooth shading compatible with Blender 3.6, 4.x, and 5.3 (no use_auto_smooth).
-    for poly in mesh.polygons:
-        poly.use_smooth = True
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
 
     uv_layer = mesh.uv_layers.new(name="UVMap")
     for poly in mesh.polygons:
@@ -263,6 +289,83 @@ def _build_mesh_object(
     obj = bpy.data.objects.new(name=name, object_data=mesh)
     bpy.context.scene.collection.objects.link(obj)
     return obj
+
+
+def _get_or_create_material(
+    name: str,
+    base_color: tuple[float, float, float, float],
+    roughness: float,
+    specular: float = 0.20,
+) -> bpy.types.Material:
+    existing = bpy.data.materials.get(name)
+    if existing is not None:
+        return existing
+    return create_principled_material(name, base_color, roughness, specular)
+
+
+def build_shoulder_mesh(
+    points: list[dict[str, float]],
+    rights: list[Vector],
+    road_width: float,
+    shoulder_width: float,
+    roundabouts: list[dict[str, float]] | None = None,
+) -> bpy.types.Object:
+    """Build drivable gravel shoulder strips flanking both sides of the asphalt ribbon."""
+    half_w = road_width * 0.5
+    shoulder_w = max(shoulder_width, 0.5)
+    safe_shoulder = max(shoulder_w, 1.0)
+
+    vertices: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+
+    def _depress_shoulder(x: float, y: float, z: float) -> float:
+        if not roundabouts:
+            return z
+        out_z = z
+        for rb in roundabouts:
+            dx = x - rb["center_x"]
+            dy = y - rb["center_y"]
+            if dx * dx + dy * dy <= (rb["outer_radius"] + 0.5) ** 2:
+                out_z = min(out_z, rb["z"] - 0.35)
+        return out_z
+
+    def _add_strip(side_sign: float) -> None:
+        base_v = len(vertices)
+        for p, right in zip(points, rights):
+            center = Vector((p["x"], p["y"], p["z"]))
+            dist = p["distance"]
+            inner_pt = center + right * (side_sign * half_w)
+            outer_pt = center + right * (side_sign * (half_w + shoulder_w))
+            inner_z = _depress_shoulder(inner_pt.x, inner_pt.y, center.z - 0.04)
+            outer_z = _depress_shoulder(outer_pt.x, outer_pt.y, center.z - 0.14)
+            v_coord = dist / 4.0
+
+            vertices.append((inner_pt.x, inner_pt.y, inner_z))
+            uvs.append((0.0, v_coord))
+            vertices.append((outer_pt.x, outer_pt.y, outer_z))
+            uvs.append((shoulder_w / safe_shoulder, v_coord))
+
+        for i in range(len(points) - 1):
+            a = base_v + i * 2
+            b = a + 1
+            d = base_v + (i + 1) * 2
+            c = d + 1
+            if side_sign > 0:
+                faces.append((a, b, c, d))
+            else:
+                faces.append((b, a, d, c))
+
+    _add_strip(-1.0)
+    _add_strip(1.0)
+
+    mat = _get_or_create_material(
+        GRAVEL_MATERIAL_NAME,
+        base_color=(0.42, 0.36, 0.28, 1.0),
+        roughness=0.92,
+        specular=0.10,
+    )
+    return _build_mesh_object(SHOULDER_MESH_NAME, vertices, faces, uvs, mat)
 
 
 def build_road_mesh(
@@ -386,8 +489,8 @@ def build_roundabout_meshes(
         roughness=0.65,
         specular=0.28,
     )
-    grass_mat = bpy.data.materials.get(TERRAIN_MATERIAL_NAME) or create_principled_material(
-        TERRAIN_MATERIAL_NAME,
+    grass_mat = _get_or_create_material(
+        GRASS_ISLAND_MATERIAL_NAME,
         base_color=(0.18, 0.28, 0.12, 1.0),
         roughness=0.92,
         specular=0.10,
@@ -524,6 +627,261 @@ def build_roundabout_meshes(
     return created_names
 
 
+def _is_valid_terrain_grid(terrain_grid: Any) -> bool:
+    if not isinstance(terrain_grid, dict):
+        return False
+    elevs = terrain_grid.get("elevations")
+    if not isinstance(elevs, list) or len(elevs) < 2:
+        return False
+    first_row = elevs[0]
+    if not isinstance(first_row, list) or len(first_row) < 2:
+        return False
+    try:
+        w = float(terrain_grid["width_m"])
+        h = float(terrain_grid["height_m"])
+        float(terrain_grid["origin_x"])
+        float(terrain_grid["origin_y"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return w > 1.0 and h > 1.0
+
+
+def _build_road_spatial_index(
+    points: list[dict[str, float]],
+    cell_size: float = 32.0,
+) -> tuple[dict[tuple[int, int], list[int]], float]:
+    """Spatial hash bucket index over road segment indices for fast distance queries."""
+    buckets: dict[tuple[int, int], list[int]] = {}
+    for seg_i in range(len(points) - 1):
+        p0 = points[seg_i]
+        p1 = points[seg_i + 1]
+        min_cx = int(math.floor(min(p0["x"], p1["x"]) / cell_size))
+        max_cx = int(math.floor(max(p0["x"], p1["x"]) / cell_size))
+        min_cy = int(math.floor(min(p0["y"], p1["y"]) / cell_size))
+        max_cy = int(math.floor(max(p0["y"], p1["y"]) / cell_size))
+        for cx in range(min_cx, max_cx + 1):
+            for cy in range(min_cy, max_cy + 1):
+                buckets.setdefault((cx, cy), []).append(seg_i)
+    return buckets, cell_size
+
+
+def _nearest_road_distance_and_z(
+    x: float,
+    y: float,
+    points: list[dict[str, float]],
+    buckets: dict[tuple[int, int], list[int]],
+    cell_size: float,
+    max_search_m: float = 200.0,
+) -> tuple[float, float]:
+    """Return (horizontal_dist_m, interpolated_road_z) to nearest centerline segment."""
+    cx0 = int(math.floor(x / cell_size))
+    cy0 = int(math.floor(y / cell_size))
+    max_ring = int(math.ceil(max_search_m / cell_size))
+    best_d2 = float("inf")
+    best_z = points[0]["z"]
+    seen_segs: set[int] = set()
+
+    for ring in range(max_ring + 1):
+        found_in_ring = False
+        for dx_c in range(-ring, ring + 1):
+            for dy_c in range(-ring, ring + 1):
+                if ring > 0 and abs(dx_c) != ring and abs(dy_c) != ring:
+                    continue
+                seg_list = buckets.get((cx0 + dx_c, cy0 + dy_c))
+                if not seg_list:
+                    continue
+                for seg_i in seg_list:
+                    if seg_i in seen_segs:
+                        continue
+                    seen_segs.add(seg_i)
+                    found_in_ring = True
+                    p0 = points[seg_i]
+                    p1 = points[seg_i + 1]
+                    sx = p1["x"] - p0["x"]
+                    sy = p1["y"] - p0["y"]
+                    seg_len2 = sx * sx + sy * sy
+                    if seg_len2 > 1e-8:
+                        t = ((x - p0["x"]) * sx + (y - p0["y"]) * sy) / seg_len2
+                        if t < 0.0:
+                            t = 0.0
+                        elif t > 1.0:
+                            t = 1.0
+                    else:
+                        t = 0.0
+                    px = p0["x"] + t * sx
+                    py = p0["y"] + t * sy
+                    d2 = (x - px) ** 2 + (y - py) ** 2
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_z = p0["z"] + t * (p1["z"] - p0["z"])
+        if found_in_ring and math.sqrt(best_d2) <= max(0.0, (ring - 0.5) * cell_size):
+            break
+
+    if not math.isfinite(best_d2):
+        # Fallback full scan if point sits beyond max_search_m.
+        for p in points:
+            d2 = (x - p["x"]) ** 2 + (y - p["y"]) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_z = p["z"]
+    return math.sqrt(best_d2), best_z
+
+
+def _build_terrain_grid_mesh(
+    terrain_grid: dict[str, Any],
+    points: list[dict[str, float]],
+    road_width: float,
+    shoulder_width: float,
+    roundabouts: list[dict[str, float]] | None = None,
+    corridor_radius_m: float = CORRIDOR_MASK_RADIUS_M,
+) -> bpy.types.Object:
+    """Build corridor-masked 2D orthophoto terrain grid mesh named 1GRASS_terrain."""
+    elevs = terrain_grid["elevations"]
+    rows = len(elevs)
+    cols = len(elevs[0])
+    origin_x = float(terrain_grid["origin_x"])
+    origin_y = float(terrain_grid["origin_y"])
+    width_m = float(terrain_grid["width_m"])
+    height_m = float(terrain_grid["height_m"])
+    dx = width_m / float(cols - 1)
+    dy = height_m / float(rows - 1)
+
+    half_w = road_width * 0.5
+    shoulder_w = max(shoulder_width, 0.5)
+    inner_flat = half_w + shoulder_w + 3.0
+    outer_blend = half_w + shoulder_w + 18.0
+    blend_span = max(outer_blend - inner_flat, 1e-6)
+
+    buckets, cell_size = _build_road_spatial_index(points, cell_size=32.0)
+
+    # Precompute keep-mask per vertex (within corridor_radius_m of road or any roundabout).
+    keep_vert = [[False] * cols for _ in range(rows)]
+    corridor_r2 = corridor_radius_m * corridor_radius_m
+    rb_list = roundabouts or []
+
+    # Fast coarse check using buckets plus exact segment distance only for kept vertices.
+    cell_search = int(math.ceil(corridor_radius_m / cell_size))
+    vert_dist_z: dict[tuple[int, int], tuple[float, float]] = {}
+
+    for r in range(rows):
+        vy = origin_y + r * dy
+        row_data = elevs[r]
+        if not isinstance(row_data, list) or len(row_data) < cols:
+            continue
+        for c in range(cols):
+            vx = origin_x + c * dx
+            near_rb = False
+            for rb in rb_list:
+                rdx = vx - rb["center_x"]
+                rdy = vy - rb["center_y"]
+                if rdx * rdx + rdy * rdy <= (rb["outer_radius"] + corridor_radius_m) ** 2:
+                    near_rb = True
+                    break
+            if not near_rb:
+                cx_b = int(math.floor(vx / cell_size))
+                cy_b = int(math.floor(vy / cell_size))
+                has_nearby_bucket = False
+                for ox in range(-cell_search, cell_search + 1):
+                    for oy in range(-cell_search, cell_search + 1):
+                        if (cx_b + ox, cy_b + oy) in buckets:
+                            has_nearby_bucket = True
+                            break
+                    if has_nearby_bucket:
+                        break
+                if not has_nearby_bucket:
+                    continue
+            d_road, z_road = _nearest_road_distance_and_z(
+                vx, vy, points, buckets, cell_size, max_search_m=corridor_radius_m + 40.0
+            )
+            if near_rb or d_road * d_road <= corridor_r2:
+                keep_vert[r][c] = True
+                vert_dist_z[(r, c)] = (d_road, z_road)
+
+    # Guarantee at least a fallback inclusion if corridor mask excluded everything.
+    if not vert_dist_z:
+        for r in range(rows):
+            vy = origin_y + r * dy
+            for c in range(cols):
+                vx = origin_x + c * dx
+                d_road, z_road = _nearest_road_distance_and_z(vx, vy, points, buckets, cell_size, 1e6)
+                keep_vert[r][c] = True
+                vert_dist_z[(r, c)] = (d_road, z_road)
+
+    # Include any quad that has at least one kept corner (collect all 4 corners).
+    used_verts: set[tuple[int, int]] = set()
+    kept_quads: list[tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]] = []
+    for r in range(rows - 1):
+        for c in range(cols - 1):
+            if (
+                keep_vert[r][c]
+                or keep_vert[r][c + 1]
+                or keep_vert[r + 1][c + 1]
+                or keep_vert[r + 1][c]
+            ):
+                quad = ((r, c), (r, c + 1), (r + 1, c + 1), (r + 1, c))
+                kept_quads.append(quad)
+                used_verts.update(quad)
+
+    vertices: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    vert_index_map: dict[tuple[int, int], int] = {}
+
+    for r, c in sorted(used_verts):
+        vx = origin_x + c * dx
+        vy = origin_y + r * dy
+        z_raw = float(elevs[r][c])
+        if not math.isfinite(z_raw):
+            z_raw = points[0]["z"]
+
+        info = vert_dist_z.get((r, c))
+        if info is None:
+            info = _nearest_road_distance_and_z(
+                vx, vy, points, buckets, cell_size, max_search_m=corridor_radius_m + 60.0
+            )
+        d_road, z_road = info
+
+        if d_road <= inner_flat:
+            vz = z_road - 0.20
+        elif d_road < outer_blend:
+            t = (d_road - inner_flat) / blend_span
+            w = 0.5 * (1.0 - math.cos(math.pi * t))
+            vz = (z_road - 0.20) * (1.0 - w) + z_raw * w
+        else:
+            vz = z_raw
+
+        for rb in rb_list:
+            rdx = vx - rb["center_x"]
+            rdy = vy - rb["center_y"]
+            if rdx * rdx + rdy * rdy <= (rb["outer_radius"] + 2.0) ** 2:
+                vz = min(vz, rb["z"] - 0.42)
+
+        u = max(0.0, min(1.0, (vx - origin_x) / width_m))
+        v = max(0.0, min(1.0, (vy - origin_y) / height_m))
+
+        vert_index_map[(r, c)] = len(vertices)
+        vertices.append((vx, vy, vz))
+        uvs.append((u, v))
+
+    # CCW in XY viewed from +Z -> upward (+Z) normal.
+    faces = [
+        (
+            vert_index_map[q0],
+            vert_index_map[q1],
+            vert_index_map[q2],
+            vert_index_map[q3],
+        )
+        for q0, q1, q2, q3 in kept_quads
+    ]
+
+    mat = _get_or_create_material(
+        TERRAIN_MATERIAL_NAME,
+        base_color=(0.18, 0.28, 0.12, 1.0),
+        roughness=0.92,
+        specular=0.10,
+    )
+    return _build_mesh_object(TERRAIN_MESH_NAME, vertices, faces, uvs, mat)
+
+
 def build_terrain_mesh(
     points: list[dict[str, float]],
     tangents_xy: list[Vector],
@@ -532,8 +890,19 @@ def build_terrain_mesh(
     shoulder_width: float,
     terrain_margin: float,
     roundabouts: list[dict[str, float]] | None = None,
-) -> bpy.types.Object:
-    """Build shoulder + flanking perimeter terrain mesh named 1GRASS_terrain."""
+    terrain_grid: dict[str, Any] | None = None,
+) -> tuple[bpy.types.Object, str]:
+    """Build 1GRASS_terrain as a real 2D ortho grid (when available) or skirt fallback."""
+    if _is_valid_terrain_grid(terrain_grid):
+        obj = _build_terrain_grid_mesh(
+            terrain_grid,  # type: ignore[arg-type]
+            points,
+            road_width,
+            shoulder_width,
+            roundabouts=roundabouts,
+        )
+        return obj, "grid"
+
     half_w = road_width * 0.5
     shoulder_w = max(shoulder_width, 0.5)
     margin_w = max(terrain_margin, 5.0)
@@ -651,13 +1020,723 @@ def build_terrain_mesh(
     add_end_cap(0, -1.0)
     add_end_cap(len(points) - 1, 1.0)
 
-    mat = create_principled_material(
+    mat = _get_or_create_material(
         TERRAIN_MATERIAL_NAME,
         base_color=(0.18, 0.28, 0.12, 1.0),
         roughness=0.92,
         specular=0.10,
     )
-    return _build_mesh_object(TERRAIN_MESH_NAME, vertices, faces, uvs, mat)
+    return _build_mesh_object(TERRAIN_MESH_NAME, vertices, faces, uvs, mat), "skirt"
+
+
+# ---------------------------------------------------------------------------
+# 3D Scenery builders (guardrails, buildings, trees, chevrons, lamps, gantries)
+# ---------------------------------------------------------------------------
+
+
+def _append_box(
+    vertices: list[tuple[float, float, float]],
+    uvs: list[tuple[float, float]],
+    faces: list[tuple[int, int, int, int]],
+    center: Vector,
+    axis_x: Vector,
+    axis_y: Vector,
+    axis_z: Vector,
+    half_x: float,
+    half_y: float,
+    half_z: float,
+    uv_scale: float = 1.0,
+) -> None:
+    """Append an oriented 3D box with outward normals and clean per-face UVs."""
+    corners = [
+        center - axis_x * half_x - axis_y * half_y - axis_z * half_z,  # 0
+        center + axis_x * half_x - axis_y * half_y - axis_z * half_z,  # 1
+        center + axis_x * half_x + axis_y * half_y - axis_z * half_z,  # 2
+        center - axis_x * half_x + axis_y * half_y - axis_z * half_z,  # 3
+        center - axis_x * half_x - axis_y * half_y + axis_z * half_z,  # 4
+        center + axis_x * half_x - axis_y * half_y + axis_z * half_z,  # 5
+        center + axis_x * half_x + axis_y * half_y + axis_z * half_z,  # 6
+        center - axis_x * half_x + axis_y * half_y + axis_z * half_z,  # 7
+    ]
+    # Face definitions ordered CCW when viewed from outside.
+    quad_specs = (
+        ((0, 1, 5, 4), 2.0 * half_x, 2.0 * half_z),  # -Y face
+        ((2, 3, 7, 6), 2.0 * half_x, 2.0 * half_z),  # +Y face
+        ((1, 2, 6, 5), 2.0 * half_y, 2.0 * half_z),  # +X face
+        ((3, 0, 4, 7), 2.0 * half_y, 2.0 * half_z),  # -X face
+        ((4, 5, 6, 7), 2.0 * half_x, 2.0 * half_y),  # +Z top
+        ((3, 2, 1, 0), 2.0 * half_x, 2.0 * half_y),  # -Z bottom
+    )
+    for idxs, w_m, h_m in quad_specs:
+        base_i = len(vertices)
+        su = w_m / uv_scale
+        sv = h_m / uv_scale
+        for ci, uv in zip(idxs, ((0.0, 0.0), (su, 0.0), (su, sv), (0.0, sv))):
+            p = corners[ci]
+            vertices.append((p.x, p.y, p.z))
+            uvs.append(uv)
+        faces.append((base_i, base_i + 1, base_i + 2, base_i + 3))
+
+
+def _append_unit_panel(
+    vertices: list[tuple[float, float, float]],
+    uvs: list[tuple[float, float]],
+    faces: list[tuple[int, int, int, int]],
+    center: Vector,
+    right: Vector,
+    forward: Vector,
+    up: Vector,
+    width: float,
+    height: float,
+    thickness: float,
+    flip_u_front: bool = False,
+) -> None:
+    """Append a thin double-sided panel with (0..1, 0..1) UVs on front & back faces."""
+    hx = width * 0.5
+    hy = thickness * 0.5
+    hz = height * 0.5
+    u0, u1 = (1.0, 0.0) if flip_u_front else (0.0, 1.0)
+
+    def _add_face(p0: Vector, p1: Vector, p2: Vector, p3: Vector, f_uvs: tuple[tuple[float, float], ...]) -> None:
+        base_i = len(vertices)
+        for p, uv in zip((p0, p1, p2, p3), f_uvs):
+            vertices.append((p.x, p.y, p.z))
+            uvs.append(uv)
+        faces.append((base_i, base_i + 1, base_i + 2, base_i + 3))
+
+    # Front face (+forward normal)
+    fc = center + forward * hy
+    _add_face(
+        fc - right * hx - up * hz,
+        fc + right * hx - up * hz,
+        fc + right * hx + up * hz,
+        fc - right * hx + up * hz,
+        ((u0, 0.0), (u1, 0.0), (u1, 1.0), (u0, 1.0)),
+    )
+    # Back face (-forward normal)
+    bc = center - forward * hy
+    _add_face(
+        bc + right * hx - up * hz,
+        bc - right * hx - up * hz,
+        bc - right * hx + up * hz,
+        bc + right * hx + up * hz,
+        ((u0, 0.0), (u1, 0.0), (u1, 1.0), (u0, 1.0)),
+    )
+    # Top edge
+    _add_face(
+        fc - right * hx + up * hz,
+        fc + right * hx + up * hz,
+        bc + right * hx + up * hz,
+        bc - right * hx + up * hz,
+        ((0.0, 0.95), (1.0, 0.95), (1.0, 1.0), (0.0, 1.0)),
+    )
+    # Bottom edge
+    _add_face(
+        bc - right * hx - up * hz,
+        bc + right * hx - up * hz,
+        fc + right * hx - up * hz,
+        fc - right * hx - up * hz,
+        ((0.0, 0.0), (1.0, 0.0), (1.0, 0.05), (0.0, 0.05)),
+    )
+
+
+def _polygon_signed_area_2d(pts: list[tuple[float, float]]) -> float:
+    area = 0.0
+    n = len(pts)
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        area += x0 * y1 - x1 * y0
+    return 0.5 * area
+
+
+def _point_in_tri_2d(
+    p: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+) -> bool:
+    def _cross(u: tuple[float, float], v: tuple[float, float], w: tuple[float, float]) -> float:
+        return (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0])
+
+    c1 = _cross(a, b, p)
+    c2 = _cross(b, c, p)
+    c3 = _cross(c, a, p)
+    return c1 >= -1e-9 and c2 >= -1e-9 and c3 >= -1e-9
+
+
+def _triangulate_ccw_polygon(pts: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
+    """Simple ear-clipping triangulation for a CCW 2D polygon (handles concave footprints)."""
+    n = len(pts)
+    if n < 3:
+        return []
+    if n == 3:
+        return [(0, 1, 2)]
+
+    indices = list(range(n))
+    tris: list[tuple[int, int, int]] = []
+    guard = n * n + 10
+    steps = 0
+    while len(indices) > 3 and steps < guard:
+        steps += 1
+        clipped = False
+        m = len(indices)
+        for i in range(m):
+            i_prev = indices[(i - 1) % m]
+            i_curr = indices[i]
+            i_next = indices[(i + 1) % m]
+            a, b, c = pts[i_prev], pts[i_curr], pts[i_next]
+            cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if cross <= 1e-8:
+                continue
+            has_inside = False
+            for j in indices:
+                if j in (i_prev, i_curr, i_next):
+                    continue
+                if _point_in_tri_2d(pts[j], a, b, c):
+                    has_inside = True
+                    break
+            if not has_inside:
+                tris.append((i_prev, i_curr, i_next))
+                indices.pop(i)
+                clipped = True
+                break
+        if not clipped:
+            # Degenerate polygon fallback: fan from vertex 0.
+            for i in range(1, len(indices) - 1):
+                tris.append((indices[0], indices[i], indices[i + 1]))
+            return tris
+
+    if len(indices) == 3:
+        tris.append((indices[0], indices[1], indices[2]))
+    return tris
+
+
+def _extract_xy_pair(item: Any) -> tuple[float, float] | None:
+    if isinstance(item, dict) and "x" in item and "y" in item:
+        try:
+            return (float(item["x"]), float(item["y"]))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(item, (list, tuple)) and len(item) >= 2:
+        try:
+            return (float(item[0]), float(item[1]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _extract_xyz_triple(item: Any, fallback_z: float = 0.0) -> tuple[float, float, float] | None:
+    if isinstance(item, dict) and "x" in item and "y" in item:
+        try:
+            return (float(item["x"]), float(item["y"]), float(item.get("z", fallback_z)))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(item, (list, tuple)) and len(item) >= 2:
+        try:
+            z_val = float(item[2]) if len(item) >= 3 else fallback_z
+            return (float(item[0]), float(item[1]), z_val)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def build_guardrail_mesh(raw_guardrails: Any) -> str | None:
+    """Build collidable W-beam steel guardrail + posts named 1WALL_guardrail."""
+    if not isinstance(raw_guardrails, list) or not raw_guardrails:
+        return None
+
+    vertices: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+    up = Vector((0.0, 0.0, 1.0))
+
+    rail_bot = 0.44
+    rail_top = 0.78
+    rail_half_t = 0.055
+    post_spacing = 4.0
+
+    for entry in raw_guardrails:
+        if isinstance(entry, dict):
+            raw_pts = entry.get("points") or []
+        elif isinstance(entry, list):
+            raw_pts = entry
+        else:
+            continue
+
+        poly: list[Vector] = []
+        for rp in raw_pts:
+            xyz = _extract_xyz_triple(rp)
+            if xyz is not None:
+                v = Vector(xyz)
+                if not poly or (v - poly[-1]).length > 0.25:
+                    poly.append(v)
+        if len(poly) < 2:
+            continue
+
+        cum_dist = 0.0
+        next_post_d = 0.0
+        for i in range(len(poly) - 1):
+            p0 = poly[i]
+            p1 = poly[i + 1]
+            seg = p1 - p0
+            seg_len = seg.length
+            if seg_len < 1e-4:
+                continue
+            tan = seg / seg_len
+            right_xy = Vector((tan.y, -tan.x, 0.0))
+            if right_xy.length < 1e-5:
+                right_xy = Vector((1.0, 0.0, 0.0))
+            else:
+                right_xy.normalize()
+
+            # Rail beam box segment.
+            u0 = cum_dist / 3.0
+            u1 = (cum_dist + seg_len) / 3.0
+            off = right_xy * rail_half_t
+            b0_l = p0 - off + up * rail_bot
+            b0_r = p0 + off + up * rail_bot
+            t0_r = p0 + off + up * rail_top
+            t0_l = p0 - off + up * rail_top
+            b1_l = p1 - off + up * rail_bot
+            b1_r = p1 + off + up * rail_bot
+            t1_r = p1 + off + up * rail_top
+            t1_l = p1 - off + up * rail_top
+
+            for quad, q_uvs in (
+                ((b0_r, b1_r, t1_r, t0_r), ((u0, 0.0), (u1, 0.0), (u1, 1.0), (u0, 1.0))),
+                ((b1_l, b0_l, t0_l, t1_l), ((u1, 0.0), (u0, 0.0), (u0, 1.0), (u1, 1.0))),
+                ((t0_r, t1_r, t1_l, t0_l), ((u0, 0.9), (u1, 0.9), (u1, 1.0), (u0, 1.0))),
+                ((b0_l, b1_l, b1_r, b0_r), ((u0, 0.0), (u1, 0.0), (u1, 0.1), (u0, 0.1))),
+            ):
+                base_i = len(vertices)
+                for pt, uv in zip(quad, q_uvs):
+                    vertices.append((pt.x, pt.y, pt.z))
+                    uvs.append(uv)
+                faces.append((base_i, base_i + 1, base_i + 2, base_i + 3))
+
+            # Steel posts spaced ~4 m along the polyline.
+            while next_post_d <= cum_dist + seg_len + 1e-4:
+                frac = max(0.0, min(1.0, (next_post_d - cum_dist) / seg_len))
+                post_base = p0.lerp(p1, frac)
+                post_center = post_base + up * ((rail_top - 0.35) * 0.5)
+                post_half_h = (rail_top + 0.35) * 0.5
+                _append_box(
+                    vertices, uvs, faces,
+                    post_center, tan, right_xy, up,
+                    0.055, 0.055, post_half_h, uv_scale=1.0,
+                )
+                next_post_d += post_spacing
+
+            cum_dist += seg_len
+
+    if not faces:
+        return None
+
+    mat = _get_or_create_material(
+        GUARDRAIL_MATERIAL_NAME,
+        base_color=(0.64, 0.66, 0.68, 1.0),
+        roughness=0.45,
+        specular=0.55,
+    )
+    _build_mesh_object(GUARDRAIL_MESH_NAME, vertices, faces, uvs, mat, smooth=False)
+    return GUARDRAIL_MESH_NAME
+
+
+def build_building_meshes(raw_buildings: Any, fallback_z: float = 0.0) -> list[str]:
+    """Build 1WALL_buildings (collidable extruded walls) and ROOF_buildings (visual cap)."""
+    if not isinstance(raw_buildings, list) or not raw_buildings:
+        return []
+
+    w_verts: list[tuple[float, float, float]] = []
+    w_uvs: list[tuple[float, float]] = []
+    w_faces: list[tuple[int, int, int, int]] = []
+
+    r_verts: list[tuple[float, float, float]] = []
+    r_uvs: list[tuple[float, float]] = []
+    r_faces: list[tuple[int, int, int]] = []
+
+    for b in raw_buildings:
+        if not isinstance(b, dict):
+            continue
+        raw_fp = b.get("footprint")
+        if not isinstance(raw_fp, list) or len(raw_fp) < 3:
+            continue
+
+        poly_2d: list[tuple[float, float]] = []
+        for item in raw_fp:
+            xy = _extract_xy_pair(item)
+            if xy is None:
+                continue
+            if not poly_2d or math.hypot(xy[0] - poly_2d[-1][0], xy[1] - poly_2d[-1][1]) > 0.15:
+                poly_2d.append(xy)
+        if len(poly_2d) >= 2 and math.hypot(poly_2d[0][0] - poly_2d[-1][0], poly_2d[0][1] - poly_2d[-1][1]) < 0.15:
+            poly_2d.pop()
+        if len(poly_2d) < 3:
+            continue
+
+        area = _polygon_signed_area_2d(poly_2d)
+        if abs(area) < 1.0:
+            continue
+        if area < 0.0:
+            poly_2d.reverse()
+
+        base_z = float(b.get("base_z", b.get("z", fallback_z)))
+        height_m = max(float(b.get("height_m", b.get("height", 6.5))), 2.5)
+        z_bot = base_z - 1.5
+        z_top = base_z + height_m
+        v_top = (z_top - z_bot) / 6.0
+
+        # Extruded outward-facing walls (CCW polygon -> (b0, b1, t1, t0) faces outward).
+        edge_acc = 0.0
+        n_pts = len(poly_2d)
+        for i in range(n_pts):
+            x0, y0 = poly_2d[i]
+            x1, y1 = poly_2d[(i + 1) % n_pts]
+            elen = math.hypot(x1 - x0, y1 - y0)
+            if elen < 0.05:
+                continue
+            u0 = edge_acc / 6.0
+            u1 = (edge_acc + elen) / 6.0
+            base_i = len(w_verts)
+            w_verts.extend(
+                [
+                    (x0, y0, z_bot),
+                    (x1, y1, z_bot),
+                    (x1, y1, z_top),
+                    (x0, y0, z_top),
+                ]
+            )
+            w_uvs.extend([(u0, 0.0), (u1, 0.0), (u1, v_top), (u0, v_top)])
+            w_faces.append((base_i, base_i + 1, base_i + 2, base_i + 3))
+            edge_acc += elen
+
+        # Flat terracotta roof cap with upward (+Z) normal.
+        tris = _triangulate_ccw_polygon(poly_2d)
+        if tris:
+            r_base = len(r_verts)
+            for px, py in poly_2d:
+                r_verts.append((px, py, z_top))
+                r_uvs.append((px / 4.0, py / 4.0))
+            for i0, i1, i2 in tris:
+                r_faces.append((r_base + i0, r_base + i1, r_base + i2))
+
+    created: list[str] = []
+    if w_faces:
+        wall_mat = _get_or_create_material(
+            BUILDING_WALL_MATERIAL_NAME,
+            base_color=(0.82, 0.76, 0.65, 1.0),
+            roughness=0.88,
+            specular=0.12,
+        )
+        _build_mesh_object(BUILDING_WALL_MESH_NAME, w_verts, w_faces, w_uvs, wall_mat, smooth=False)
+        created.append(BUILDING_WALL_MESH_NAME)
+
+    if r_faces:
+        roof_mat = _get_or_create_material(
+            BUILDING_ROOF_MATERIAL_NAME,
+            base_color=(0.64, 0.34, 0.22, 1.0),
+            roughness=0.86,
+            specular=0.14,
+        )
+        _build_mesh_object(BUILDING_ROOF_MESH_NAME, r_verts, r_faces, r_uvs, roof_mat, smooth=False)
+        created.append(BUILDING_ROOF_MESH_NAME)
+
+    return created
+
+
+def build_tree_meshes(raw_trees: Any, fallback_z: float = 0.0) -> list[str]:
+    """Build low-poly visual TREE_trunks (6-sided) and TREE_canopies (2-tier cones)."""
+    if not isinstance(raw_trees, list) or not raw_trees:
+        return []
+
+    t_verts: list[tuple[float, float, float]] = []
+    t_uvs: list[tuple[float, float]] = []
+    t_faces: list[tuple[int, ...]] = []
+
+    c_verts: list[tuple[float, float, float]] = []
+    c_uvs: list[tuple[float, float]] = []
+    c_faces: list[tuple[int, ...]] = []
+
+    sides = 6
+    two_pi = 2.0 * math.pi
+
+    for idx, tr in enumerate(raw_trees):
+        if not isinstance(tr, dict) or "x" not in tr or "y" not in tr:
+            continue
+        tx = float(tr["x"])
+        ty = float(tr["y"])
+        tz = float(tr.get("z", tr.get("base_z", fallback_z)))
+        height_m = max(float(tr.get("height_m", tr.get("height", 8.0))), 3.0)
+        radius = max(float(tr.get("radius_m", tr.get("radius", tr.get("canopy_radius", height_m * 0.34)))), 1.0)
+        rot_offset = (idx * 0.73) % two_pi
+
+        # 6-sided tapered trunk sunk -0.5 m into terrain.
+        z_bot = tz - 0.5
+        z_top = tz + height_m * 0.48
+        r_bot = max(0.18, radius * 0.14)
+        r_top = max(0.10, radius * 0.08)
+        base_v = len(t_verts)
+        for s in range(sides):
+            ang = rot_offset + (s / float(sides)) * two_pi
+            ca, sa = math.cos(ang), math.sin(ang)
+            t_verts.append((tx + r_bot * ca, ty + r_bot * sa, z_bot))
+            t_uvs.append((s / float(sides), 0.0))
+            t_verts.append((tx + r_top * ca, ty + r_top * sa, z_top))
+            t_uvs.append((s / float(sides), 1.5))
+
+        for s in range(sides):
+            s_next = (s + 1) % sides
+            b0 = base_v + s * 2
+            t0 = b0 + 1
+            b1 = base_v + s_next * 2
+            t1 = b1 + 1
+            # Outward radial winding.
+            t_faces.append((b0, b1, t1, t0))
+
+        # 2-tier low-poly canopy cones.
+        tiers = (
+            (tz + height_m * 0.34, tz + height_m * 0.80, radius * 1.05, rot_offset),
+            (tz + height_m * 0.58, tz + height_m * 1.04, radius * 0.74, rot_offset + math.pi / sides),
+        )
+        for z_c_bot, z_c_top, r_c, tier_rot in tiers:
+            apex_i = len(c_verts)
+            c_verts.append((tx, ty, z_c_top))
+            c_uvs.append((0.5, 1.0))
+            ring_start = len(c_verts)
+            for s in range(sides):
+                ang = tier_rot + (s / float(sides)) * two_pi
+                c_verts.append((tx + r_c * math.cos(ang), ty + r_c * math.sin(ang), z_c_bot))
+                c_uvs.append((s / float(sides), 0.0))
+            for s in range(sides):
+                s_next = (s + 1) % sides
+                # CCW from outside -> outward/upward normal.
+                c_faces.append((ring_start + s, ring_start + s_next, apex_i))
+
+    created: list[str] = []
+    if t_faces:
+        bark_mat = _get_or_create_material(
+            TREE_TRUNK_MATERIAL_NAME,
+            base_color=(0.30, 0.22, 0.16, 1.0),
+            roughness=0.95,
+            specular=0.05,
+        )
+        _build_mesh_object(TREE_TRUNK_MESH_NAME, t_verts, t_faces, t_uvs, bark_mat, smooth=True)
+        created.append(TREE_TRUNK_MESH_NAME)
+
+    if c_faces:
+        foliage_mat = _get_or_create_material(
+            TREE_CANOPY_MATERIAL_NAME,
+            base_color=(0.18, 0.30, 0.14, 1.0),
+            roughness=0.90,
+            specular=0.08,
+        )
+        _build_mesh_object(TREE_CANOPY_MESH_NAME, c_verts, c_faces, c_uvs, foliage_mat, smooth=False)
+        created.append(TREE_CANOPY_MESH_NAME)
+
+    return created
+
+
+def build_chevron_meshes(raw_chevrons: Any, fallback_z: float = 0.0) -> str | None:
+    """Build angled warning chevron sign panels + posts named SIGN_chevrons (visual only)."""
+    if not isinstance(raw_chevrons, list) or not raw_chevrons:
+        return None
+
+    vertices: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+    up = Vector((0.0, 0.0, 1.0))
+
+    for ch in raw_chevrons:
+        if not isinstance(ch, dict) or "x" not in ch or "y" not in ch:
+            continue
+        cx = float(ch["x"])
+        cy = float(ch["y"])
+        cz = float(ch.get("z", fallback_z))
+        heading = float(ch.get("heading", 0.0))
+        direction = str(ch.get("direction", "right")).lower()
+
+        fwd = Vector((math.cos(heading), math.sin(heading), 0.0)).normalized()
+        right = Vector((fwd.y, -fwd.x, 0.0)).normalized()
+        base = Vector((cx, cy, cz))
+
+        # Support post sunk -0.35 m below ground.
+        _append_box(
+            vertices, uvs, faces,
+            base + up * 0.45, fwd, right, up,
+            0.04, 0.04, 0.80, uv_scale=1.0,
+        )
+        # Double-sided warning panel facing approaching driver.
+        _append_unit_panel(
+            vertices, uvs, faces,
+            center=base + up * 1.55,
+            right=right,
+            forward=fwd,
+            up=up,
+            width=1.20,
+            height=0.75,
+            thickness=0.06,
+            flip_u_front=(direction == "left"),
+        )
+
+    if not faces:
+        return None
+
+    mat = _get_or_create_material(
+        CHEVRON_MATERIAL_NAME,
+        base_color=(0.95, 0.78, 0.08, 1.0),
+        roughness=0.45,
+        specular=0.40,
+    )
+    _build_mesh_object(CHEVRON_MESH_NAME, vertices, faces, uvs, mat, smooth=False)
+    return CHEVRON_MESH_NAME
+
+
+def build_lamp_meshes(raw_lamps: Any, fallback_z: float = 0.0) -> str | None:
+    """Build street lamp poles + outward arms + luminaire heads named LAMP_posts (visual only)."""
+    if not isinstance(raw_lamps, list) or not raw_lamps:
+        return None
+
+    vertices: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+    up = Vector((0.0, 0.0, 1.0))
+
+    for lamp in raw_lamps:
+        if not isinstance(lamp, dict) or "x" not in lamp or "y" not in lamp:
+            continue
+        lx = float(lamp["x"])
+        ly = float(lamp["y"])
+        lz = float(lamp.get("z", fallback_z))
+        heading = float(lamp.get("heading", 0.0))
+        pole_h = max(float(lamp.get("height_m", 7.2)), 4.0)
+        arm_len = 1.6
+
+        fwd = Vector((math.cos(heading), math.sin(heading), 0.0)).normalized()
+        right = Vector((fwd.y, -fwd.x, 0.0)).normalized()
+        base = Vector((lx, ly, lz))
+
+        # Vertical pole sunk -0.35 m.
+        _append_box(
+            vertices, uvs, faces,
+            base + up * ((pole_h - 0.35) * 0.5),
+            fwd, right, up,
+            0.09, 0.09, (pole_h + 0.35) * 0.5, uv_scale=1.0,
+        )
+        # Outward arm.
+        _append_box(
+            vertices, uvs, faces,
+            base + fwd * (arm_len * 0.5) + up * (pole_h - 0.12),
+            fwd, right, up,
+            arm_len * 0.5, 0.06, 0.06, uv_scale=1.0,
+        )
+        # Luminaire head.
+        _append_box(
+            vertices, uvs, faces,
+            base + fwd * arm_len + up * (pole_h - 0.18),
+            fwd, right, up,
+            0.28, 0.14, 0.08, uv_scale=1.0,
+        )
+
+    if not faces:
+        return None
+
+    mat = _get_or_create_material(
+        LAMP_MATERIAL_NAME,
+        base_color=(0.24, 0.26, 0.30, 1.0),
+        roughness=0.52,
+        specular=0.45,
+    )
+    _build_mesh_object(LAMP_MESH_NAME, vertices, faces, uvs, mat, smooth=False)
+    return LAMP_MESH_NAME
+
+
+def build_gantry_meshes(
+    points: list[dict[str, float]],
+    rights: list[Vector],
+    tangents_3d: list[Vector],
+    road_width: float,
+) -> list[str]:
+    """Build overhead timing arches GANTRY_start and GANTRY_finish (+ steel GANTRY_posts)."""
+    total_len = max(points[-1]["distance"] - points[0]["distance"], 0.0)
+    if total_len < 40.0:
+        return []
+
+    base_d = points[0]["distance"]
+    time0_d = base_d + min(18.0, total_len * 0.18)
+    time1_d = base_d + max(total_len - 10.0, total_len * 0.85)
+    span_w = road_width + 2.5
+    half_span = span_w * 0.5
+    clearance_h = 5.4
+    banner_h = 1.1
+    banner_t = 0.45
+    up = Vector((0.0, 0.0, 1.0))
+
+    post_verts: list[tuple[float, float, float]] = []
+    post_uvs: list[tuple[float, float]] = []
+    post_faces: list[tuple[int, int, int, int]] = []
+
+    banner_mat = _get_or_create_material(
+        GANTRY_MATERIAL_NAME,
+        base_color=(0.90, 0.90, 0.90, 1.0),
+        roughness=0.55,
+        specular=0.25,
+    )
+
+    created: list[str] = []
+    for g_name, station_d in (
+        (GANTRY_START_MESH_NAME, time0_d),
+        (GANTRY_FINISH_MESH_NAME, time1_d),
+    ):
+        pos, right, tan3 = sample_track_frame(points, rights, tangents_3d, station_d)
+        fwd_xy = Vector((tan3.x, tan3.y, 0.0))
+        if fwd_xy.length < 1e-5:
+            fwd_xy = Vector((1.0, 0.0, 0.0))
+        else:
+            fwd_xy.normalize()
+        right_xy = Vector((fwd_xy.y, -fwd_xy.x, 0.0)).normalized()
+
+        # Steel support legs sunk -0.5 m into terrain up to top of banner.
+        pillar_top = clearance_h + banner_h
+        pillar_half_h = (pillar_top + 0.5) * 0.5
+        pillar_center_z = (pillar_top - 0.5) * 0.5
+        for side_sign in (-1.0, 1.0):
+            p_pos = pos + right_xy * (side_sign * half_span) + up * pillar_center_z
+            _append_box(
+                post_verts, post_uvs, post_faces,
+                p_pos, fwd_xy, right_xy, up,
+                0.20, 0.20, pillar_half_h, uv_scale=1.0,
+            )
+
+        # Overhead checkered banner mesh.
+        b_verts: list[tuple[float, float, float]] = []
+        b_uvs: list[tuple[float, float]] = []
+        b_faces: list[tuple[int, int, int, int]] = []
+        _append_unit_panel(
+            b_verts, b_uvs, b_faces,
+            center=pos + up * (clearance_h + banner_h * 0.5),
+            right=right_xy,
+            forward=fwd_xy,
+            up=up,
+            width=span_w,
+            height=banner_h,
+            thickness=banner_t,
+            flip_u_front=False,
+        )
+        _build_mesh_object(g_name, b_verts, b_faces, b_uvs, banner_mat, smooth=False)
+        created.append(g_name)
+
+    if post_faces:
+        post_mat = _get_or_create_material(
+            LAMP_MATERIAL_NAME,
+            base_color=(0.24, 0.26, 0.30, 1.0),
+            roughness=0.52,
+            specular=0.45,
+        )
+        _build_mesh_object(GANTRY_POSTS_MESH_NAME, post_verts, post_faces, post_uvs, post_mat, smooth=False)
+        created.append(GANTRY_POSTS_MESH_NAME)
+
+    return created
 
 
 def sample_track_frame(
@@ -861,13 +1940,18 @@ def main(argv: list[str] | None = None) -> int:
 
     raw_roundabouts = spec.get("roundabouts") or []
     roundabouts = _normalize_roundabouts(raw_roundabouts)
+    terrain_grid = spec.get("terrain_grid")
+    scenery = spec.get("scenery") if isinstance(spec.get("scenery"), dict) else {}
 
     points = normalize_points(spec["points"])
     tangents_xy, rights, tangents_3d = compute_frames(points, smooth_window=2)
 
     clear_scene()
     road_obj = build_road_mesh(points, rights, road_width)
-    terrain_obj = build_terrain_mesh(
+    shoulder_obj = build_shoulder_mesh(
+        points, rights, road_width, shoulder_width, roundabouts=roundabouts
+    )
+    terrain_obj, terrain_mode = build_terrain_mesh(
         points,
         tangents_xy,
         rights,
@@ -875,19 +1959,51 @@ def main(argv: list[str] | None = None) -> int:
         shoulder_width,
         terrain_margin,
         roundabouts=roundabouts,
+        terrain_grid=terrain_grid if isinstance(terrain_grid, dict) else None,
     )
     roundabout_meshes = build_roundabout_meshes(raw_roundabouts)
+
+    # Optional V3 3D scenery builders.
+    scenery_meshes: list[str] = []
+    if scenery:
+        fallback_z = points[0]["z"]
+        gr_name = build_guardrail_mesh(scenery.get("guardrails"))
+        if gr_name:
+            scenery_meshes.append(gr_name)
+        scenery_meshes.extend(build_building_meshes(scenery.get("buildings"), fallback_z=fallback_z))
+        scenery_meshes.extend(build_tree_meshes(scenery.get("trees"), fallback_z=fallback_z))
+        ch_name = build_chevron_meshes(scenery.get("chevrons"), fallback_z=fallback_z)
+        if ch_name:
+            scenery_meshes.append(ch_name)
+        lm_name = build_lamp_meshes(scenery.get("street_lamps"), fallback_z=fallback_z)
+        if lm_name:
+            scenery_meshes.append(lm_name)
+        scenery_meshes.extend(build_gantry_meshes(points, rights, tangents_3d, road_width))
+
     empties = create_ac_empties(points, rights, tangents_3d, road_width, shoulder_width)
 
     fbx_path = output_dir / f"{slug}.fbx"
     export_fbx(fbx_path)
 
+    # Resolve optional external terrain orthophoto relative to input spec directory.
+    external_textures: dict[str, Path] = {}
+    if isinstance(terrain_grid, dict):
+        ortho_rel = terrain_grid.get("ortho_image_path")
+        if isinstance(ortho_rel, str) and ortho_rel.strip():
+            candidate = (input_path.parent / ortho_rel.strip()).resolve()
+            if candidate.is_file():
+                external_textures["terrain_ortho.png"] = candidate
+
     kn5_path = output_dir / f"{slug}.kn5"
-    kn5_result = export_scene_to_kn5(kn5_path, scene=bpy.context.scene)
+    kn5_result = export_scene_to_kn5(
+        kn5_path,
+        scene=bpy.context.scene,
+        external_textures=external_textures or None,
+    )
 
     hook_result = export_kn5_hook(output_dir, slug, spec)
 
-    all_meshes = [road_obj.name, terrain_obj.name] + roundabout_meshes
+    all_meshes = [road_obj.name, shoulder_obj.name, terrain_obj.name] + roundabout_meshes + scenery_meshes
     info = {
         "slug": slug,
         "fbx_path": fbx_path.name,
@@ -895,6 +2011,9 @@ def main(argv: list[str] | None = None) -> int:
         "kn5_info": kn5_result,
         "meshes": all_meshes,
         "roundabout_meshes": roundabout_meshes,
+        "scenery_meshes": scenery_meshes,
+        "terrain_mode": terrain_mode,
+        "ortho_embedded": bool(kn5_result.get("ortho_embedded", False)),
         "empties": empties,
         "point_count": len(points),
         "length_m": float(stats.get("length_m", points[-1]["distance"] - points[0]["distance"])),
@@ -908,7 +2027,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"[generate_track] Exported {fbx_path.name} + {kn5_path.name} "
-        f"(meshes={len(all_meshes)}, roundabouts={len(roundabouts)}, "
+        f"(meshes={len(all_meshes)}, terrain_mode={terrain_mode}, ortho={info['ortho_embedded']}, "
+        f"roundabouts={len(roundabouts)}, scenery={len(scenery_meshes)}, "
         f"empties={len(empties)}, points={len(points)}, kn5_bytes={kn5_result['size_bytes']})"
     )
     return 0
