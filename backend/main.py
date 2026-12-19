@@ -16,11 +16,33 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 try:
-    from backend.gis_pipeline import build_track_spec, save_track_spec, slugify_name
-    from backend.models import GenerateRequest, HealthResponse, JobStatusResponse
+    from backend.gis_pipeline import (
+        build_track_spec,
+        preview_route,
+        save_track_spec,
+        slugify_name,
+    )
+    from backend.models import (
+        GenerateRequest,
+        HealthResponse,
+        JobStatusResponse,
+        RoutePreviewRequest,
+        RoutePreviewResponse,
+    )
 except ImportError:
-    from gis_pipeline import build_track_spec, save_track_spec, slugify_name
-    from models import GenerateRequest, HealthResponse, JobStatusResponse
+    from gis_pipeline import (
+        build_track_spec,
+        preview_route,
+        save_track_spec,
+        slugify_name,
+    )
+    from models import (
+        GenerateRequest,
+        HealthResponse,
+        JobStatusResponse,
+        RoutePreviewRequest,
+        RoutePreviewResponse,
+    )
 
 BACKEND_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BACKEND_DIR.parent
@@ -78,6 +100,8 @@ def _build_status_response(record: dict[str, Any]) -> JobStatusResponse:
         elevation_gain_m=record.get("elevation_gain_m"),
         used_fallback=bool(record.get("used_fallback", False)),
         blender_exported=bool(record.get("blender_exported", False)),
+        kn5_exported=bool(record.get("kn5_exported", False)),
+        roundabout_count=int(record.get("roundabout_count", 0)),
         error=record.get("error"),
         download_url=record.get("download_url"),
     )
@@ -113,12 +137,25 @@ def _run_generation_job(
             step="Procesando trazado y elevación...",
         )
         point_dicts = [{"lat": p.lat, "lon": p.lon} for p in payload.points]
+        routed_dicts = (
+            [{"lat": p.lat, "lon": p.lon} for p in payload.routed_points]
+            if payload.routed_points
+            else None
+        )
+        roundabout_dicts = (
+            [rb.model_dump() for rb in payload.roundabouts]
+            if payload.roundabouts is not None
+            else None
+        )
         spec = build_track_spec(
             name=payload.name,
             points=point_dicts,
             road_width=payload.road_width,
             elevation_smoothing=payload.elevation_smoothing,
             offline_demo=payload.offline_demo,
+            snap_to_road=payload.snap_to_road,
+            routed_points=routed_dicts,
+            roundabouts=roundabout_dicts,
         )
         save_track_spec(spec, spec_path)
         _update_job(
@@ -127,6 +164,7 @@ def _run_generation_job(
             track_length_m=spec["stats"]["length_m"],
             elevation_gain_m=spec["stats"]["elevation_gain_m"],
             used_fallback=bool(spec["used_fallback"]),
+            roundabout_count=len(spec.get("roundabouts", [])),
         )
         slug = spec["slug"]
         zip_path = job_dir / f"{slug}.zip"
@@ -174,11 +212,12 @@ def _run_generation_job(
             )
 
         fbx_path = blender_out_dir / f"{slug}.fbx"
-        if not fbx_path.is_file() or fbx_path.stat().st_size == 0:
+        kn5_path = blender_out_dir / f"{slug}.kn5"
+        if not kn5_path.is_file() or kn5_path.stat().st_size == 0:
             raise RuntimeError(
-                f"Blender finalizó pero no se generó el archivo esperado: {fbx_path.name}"
+                f"Blender finalizó pero no se generó el archivo KN5 esperado: {kn5_path.name}"
             )
-        _update_job(job_id, blender_exported=True)
+        _update_job(job_id, blender_exported=True, kn5_exported=True)
 
         # 3. Assetto Corsa ZIP packaging
         _update_job(
@@ -190,7 +229,8 @@ def _run_generation_job(
         package_track = _import_package_track()
         package_track(
             track_spec=spec,
-            fbx_path=fbx_path,
+            fbx_path=fbx_path if (fbx_path.is_file() and fbx_path.stat().st_size > 0) else None,
+            kn5_path=kn5_path,
             output_zip_path=zip_path,
         )
         if not zip_path.is_file() or zip_path.stat().st_size == 0:
@@ -240,6 +280,18 @@ def health() -> HealthResponse:
     )
 
 
+@app.post("/route/preview", response_model=RoutePreviewResponse)
+def route_preview(payload: RoutePreviewRequest) -> RoutePreviewResponse:
+    """Snap waypoints to roads and detect roundabouts along the previewed route."""
+    waypoint_dicts = [{"lat": p.lat, "lon": p.lon} for p in payload.waypoints]
+    result = preview_route(
+        waypoints=waypoint_dicts,
+        snap_to_road=payload.snap_to_road,
+        offline_demo=payload.offline_demo,
+    )
+    return RoutePreviewResponse(**result)
+
+
 @app.post("/generate", response_model=JobStatusResponse, status_code=202)
 def generate_track(payload: GenerateRequest) -> JobStatusResponse:
     """Enqueue an asynchronous track-generation job and return its initial status."""
@@ -255,6 +307,8 @@ def generate_track(payload: GenerateRequest) -> JobStatusResponse:
         "elevation_gain_m": None,
         "used_fallback": False,
         "blender_exported": False,
+        "kn5_exported": False,
+        "roundabout_count": 0,
         "error": None,
         "download_url": None,
         "zip_path": None,

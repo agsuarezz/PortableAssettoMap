@@ -23,6 +23,54 @@ class LatLonPoint(BaseModel):
     lon: float = Field(..., ge=-180.0, le=180.0)
 
 
+class RoundaboutInput(BaseModel):
+    """Detected or user-supplied roundabout metadata in WGS84 coordinates."""
+
+    id: str = "rb_0"
+    name: str = ""
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    radius_m: float = Field(default=16.0, ge=4.0, le=120.0)
+    ring_latlon: list[LatLonPoint] = Field(default_factory=list)
+
+
+class RouteFeature(BaseModel):
+    """Notable map feature detected along a previewed route."""
+
+    type: str
+    lat: float
+    lon: float
+    label: str
+
+
+class RoutePreviewRequest(BaseModel):
+    """Payload to snap waypoints to real roads and detect route features."""
+
+    waypoints: list[LatLonPoint] = Field(default_factory=list)
+    snap_to_road: bool = True
+    offline_demo: bool = False
+
+    @model_validator(mode="after")
+    def _validate_waypoints(self) -> "RoutePreviewRequest":
+        if not self.offline_demo and len(self.waypoints) < 2:
+            raise ValueError(
+                "Se requieren al menos 2 waypoints cuando offline_demo es False."
+            )
+        return self
+
+
+class RoutePreviewResponse(BaseModel):
+    """Previewed road-following polyline and detected features."""
+
+    geometry: list[LatLonPoint]
+    distance_m: float
+    snapped: bool
+    routing_source: str
+    roundabouts: list[RoundaboutInput]
+    features: list[RouteFeature]
+    suggested_road_width: float = 7.0
+
+
 class GenerateRequest(BaseModel):
     """Payload to start asynchronous track generation."""
 
@@ -33,6 +81,9 @@ class GenerateRequest(BaseModel):
     road_width: float = Field(default=7.0, ge=4.0, le=15.0)
     elevation_smoothing: float = Field(default=0.5, ge=0.0, le=1.0)
     offline_demo: bool = Field(default=False)
+    snap_to_road: bool = True
+    routed_points: list[LatLonPoint] | None = None
+    roundabouts: list[RoundaboutInput] | None = None
 
     @field_validator("name", mode="before")
     @classmethod
@@ -43,7 +94,8 @@ class GenerateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_points(self) -> "GenerateRequest":
-        if not self.offline_demo and len(self.points) < 2:
+        has_routed = self.routed_points is not None and len(self.routed_points) >= 2
+        if not self.offline_demo and len(self.points) < 2 and not has_routed:
             raise ValueError(
                 "Se requieren al menos 2 puntos cuando offline_demo es False."
             )
@@ -70,5 +122,7 @@ class JobStatusResponse(BaseModel):
     elevation_gain_m: float | None = None
     used_fallback: bool = False
     blender_exported: bool = False
+    kn5_exported: bool = False
+    roundabout_count: int = 0
     error: str | None = None
     download_url: str | None = None
