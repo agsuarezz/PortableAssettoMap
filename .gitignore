@@ -1,0 +1,9 @@
+backend/.venv/
+backend/.env
+backend/jobs/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+gemini-code-1797681816449.md
