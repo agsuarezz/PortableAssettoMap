@@ -89,3 +89,24 @@ export function formatElevation(meters) {
 export function formatCoord(value) {
   return Number(value).toFixed(5);
 }
+
+/**
+ * UI metadata for routing_source values returned by POST /route/preview.
+ */
+export function getRoutingSourceMeta(source, isRouting = false) {
+  if (isRouting) {
+    return { key: "loading", label: "Calculando..." };
+  }
+  switch (source) {
+    case "osrm":
+      return { key: "osrm", label: "OSRM" };
+    case "overpass":
+      return { key: "overpass", label: "Overpass" };
+    case "offline_demo":
+      return { key: "offline_demo", label: "Demo offline" };
+    case "direct":
+      return { key: "direct", label: "Libre" };
+    default:
+      return { key: "direct", label: "Libre" };
+  }
+}

@@ -48,22 +48,68 @@ export async function fetchHealth(signal) {
   return response.json();
 }
 
+function normalizeLatLonList(list) {
+  return list.map((pt) => ({
+    lat: Number(pt.lat.toFixed(6)),
+    lon: Number(pt.lon.toFixed(6)),
+  }));
+}
+
+export async function fetchRoutePreview(
+  { waypoints, snap_to_road = true, offline_demo = false },
+  signal
+) {
+  const payload = {
+    waypoints: normalizeLatLonList(waypoints),
+    snap_to_road: Boolean(snap_to_road),
+    offline_demo: Boolean(offline_demo),
+  };
+
+  const response = await fetch(`${API_BASE_URL}/route/preview`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      await parseErrorDetail(
+        response,
+        `No se pudo calcular la ruta (HTTP ${response.status}).`
+      )
+    );
+  }
+
+  return response.json();
+}
+
 export async function submitGenerateJob({
   name,
   points,
   road_width,
   elevation_smoothing,
   offline_demo,
+  snap_to_road = true,
+  routed_points = null,
+  roundabouts = null,
 }) {
   const payload = {
     name,
-    points: points.map((pt) => ({
-      lat: Number(pt.lat.toFixed(6)),
-      lon: Number(pt.lon.toFixed(6)),
-    })),
+    points: normalizeLatLonList(points),
     road_width,
     elevation_smoothing,
     offline_demo,
+    snap_to_road: Boolean(snap_to_road),
+    routed_points:
+      Array.isArray(routed_points) && routed_points.length >= 2
+        ? normalizeLatLonList(routed_points)
+        : null,
+    roundabouts:
+      Array.isArray(roundabouts) && roundabouts.length > 0 ? roundabouts : null,
   };
 
   const response = await fetch(`${API_BASE_URL}/generate`, {

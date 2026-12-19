@@ -1,6 +1,6 @@
 import React from "react";
 import { API_BASE_URL } from "../api.js";
-import { formatDistance } from "../utils/geo.js";
+import { formatDistance, getRoutingSourceMeta } from "../utils/geo.js";
 import JobStatusCard from "./JobStatusCard.jsx";
 
 function HealthIndicator({ health, onRetry }) {
@@ -58,6 +58,11 @@ export default function ControlPanel({
   onElevationSmoothingPctChange,
   offlineDemo,
   onOfflineDemoChange,
+  snapToRoad,
+  onSnapToRoadChange,
+  routePreview,
+  isRouting,
+  routingHint,
   pointsCount,
   distanceMeters,
   health,
@@ -71,6 +76,15 @@ export default function ControlPanel({
   onSubmit,
 }) {
   const smoothingFactor = (elevationSmoothingPct / 100).toFixed(2);
+  const routingSource = snapToRoad ? routePreview?.routing_source : "direct";
+  const routingMeta = getRoutingSourceMeta(routingSource, isRouting);
+  const roundabouts = Array.isArray(routePreview?.roundabouts)
+    ? routePreview.roundabouts
+    : [];
+  const isRoadDistance =
+    pointsCount >= 2 &&
+    Boolean(routePreview?.snapped) &&
+    routePreview?.routing_source !== "direct";
 
   const handleFormSubmit = (event) => {
     event.preventDefault();
@@ -184,6 +198,24 @@ export default function ControlPanel({
           </div>
         </div>
 
+        <label className="toggle-card" htmlFor="snap-to-road">
+          <input
+            id="snap-to-road"
+            type="checkbox"
+            className="toggle-input"
+            checked={snapToRoad}
+            onChange={(e) => onSnapToRoadChange?.(e.target.checked)}
+            disabled={isBusy}
+          />
+          <span className="toggle-switch" aria-hidden="true" />
+          <span className="toggle-copy">
+            <strong>Seguir carreteras</strong>
+            <span>
+              Ajuste automático a carreteras y detección de rotondas
+            </span>
+          </span>
+        </label>
+
         <label className="toggle-card" htmlFor="offline-demo">
           <input
             id="offline-demo"
@@ -200,20 +232,63 @@ export default function ControlPanel({
           </span>
         </label>
 
-        <div className="route-summary">
-          <div>
-            <span className="route-summary__label">Waypoints</span>
-            <strong className="route-summary__value tabular">
-              {pointsCount}
-            </strong>
+        <div className="route-summary-card">
+          <div className="route-summary">
+            <div>
+              <span className="route-summary__label">Waypoints</span>
+              <strong className="route-summary__value tabular">
+                {pointsCount}
+              </strong>
+            </div>
+            <div className="route-summary__divider" aria-hidden="true" />
+            <div>
+              <span className="route-summary__label">
+                {isRoadDistance ? "Dist. carretera" : "Distancia aprox."}
+              </span>
+              <strong className="route-summary__value tabular">
+                {formatDistance(distanceMeters)}
+              </strong>
+            </div>
           </div>
-          <div className="route-summary__divider" aria-hidden="true" />
-          <div>
-            <span className="route-summary__label">Distancia aprox.</span>
-            <strong className="route-summary__value tabular">
-              {formatDistance(distanceMeters)}
-            </strong>
-          </div>
+
+          {pointsCount >= 2 && (
+            <div className="routing-meta">
+              <span className={`routing-pill routing-pill--${routingMeta.key}`}>
+                {isRouting && (
+                  <span className="spinner spinner--xs" aria-hidden="true" />
+                )}
+                {routingMeta.label}
+              </span>
+              <span
+                className={`roundabout-pill ${
+                  roundabouts.length === 0 ? "roundabout-pill--muted" : ""
+                }`}
+              >
+                &#x21bb; {roundabouts.length}{" "}
+                {roundabouts.length === 1 ? "rotonda" : "rotondas"}
+              </span>
+            </div>
+          )}
+
+          {roundabouts.length > 0 && (
+            <div className="roundabout-list" aria-label="Rotondas detectadas">
+              {roundabouts.slice(0, 3).map((rb, idx) => (
+                <span key={rb.id || `rb-${idx}`} className="roundabout-chip">
+                  {rb.name || `Rotonda ${idx + 1}`}
+                  {Number.isFinite(Number(rb.radius_m))
+                    ? ` · ${Math.round(Number(rb.radius_m))} m`
+                    : ""}
+                </span>
+              ))}
+              {roundabouts.length > 3 && (
+                <span className="roundabout-chip roundabout-chip--more">
+                  +{roundabouts.length - 3} más
+                </span>
+              )}
+            </div>
+          )}
+
+          {routingHint && <p className="routing-hint">{routingHint}</p>}
         </div>
 
         <button
