@@ -233,6 +233,45 @@ def _render_outline_png(
     return _image_to_png_bytes(img)
 
 
+def _extract_v3_metadata(track_spec: dict[str, Any]) -> dict[str, Any]:
+    """Extract optional V3 elevation, orthophoto, and scenery counts safely."""
+    stats = track_spec.get("stats") or {}
+    scenery = track_spec.get("scenery") or {}
+    elev_src = str(track_spec.get("elevation_source") or stats.get("elevation_source") or "").strip()
+    ortho_src = str(track_spec.get("ortho_source") or stats.get("ortho_source") or "").strip()
+    building_count = int(
+        stats.get("building_count")
+        if stats.get("building_count") is not None
+        else len(scenery.get("buildings") or [])
+    )
+    tree_count = int(
+        stats.get("tree_count")
+        if stats.get("tree_count") is not None
+        else len(scenery.get("trees") or [])
+    )
+    return {
+        "elevation_source": elev_src,
+        "ortho_source": ortho_src,
+        "building_count": max(0, building_count),
+        "tree_count": max(0, tree_count),
+    }
+
+
+def _format_source_label(code: str) -> str:
+    labels = {
+        "ign_mdt05": "IGN MDT05 (5m)",
+        "eudem25m": "EU-DEM (25m)",
+        "open_meteo": "Open-Meteo",
+        "open_elevation": "Open-Elevation",
+        "offline_demo": "Demo offline",
+        "fallback": "Fallback",
+        "ign_pnoa": "IGN PNOA",
+        "esri_world_imagery": "Esri Satélite",
+        "procedural": "Procedural",
+    }
+    return labels.get(code, code)
+
+
 def _render_preview_png(track_spec: dict[str, Any], has_kn5: bool = False) -> bytes:
     """Generate a clean 1022x575 Content Manager preview card."""
     width, height = 1022, 575
@@ -339,13 +378,26 @@ def _render_preview_png(track_spec: dict[str, Any], has_kn5: bool = False) -> by
     # Footer metadata.
     lat = float(origin.get("lat", 0.0))
     lon = float(origin.get("lon", 0.0))
+    v3_meta = _extract_v3_metadata(track_spec)
     status_label = (
         "Listo para Content Manager (.kn5)"
         if has_kn5
         else "Generado para Assetto Corsa / ksEditor"
     )
     footer = f"Point-to-Point  |  Coords: {lat:.4f}, {lon:.4f}  |  {status_label}"
-    draw.text((48, 492), footer, fill=(148, 163, 184, 255), font=font_sub)
+    draw.text((48, 482), footer, fill=(148, 163, 184, 255), font=font_sub)
+
+    sub_parts: list[str] = []
+    if v3_meta["elevation_source"]:
+        sub_parts.append(f"Elevación: {_format_source_label(v3_meta['elevation_source'])}")
+    if v3_meta["ortho_source"]:
+        sub_parts.append(f"Ortofoto: {_format_source_label(v3_meta['ortho_source'])}")
+    if v3_meta["building_count"] > 0 or v3_meta["tree_count"] > 0:
+        sub_parts.append(
+            f"Escenario: {v3_meta['building_count']} edificios, {v3_meta['tree_count']} árboles"
+        )
+    if sub_parts:
+        draw.text((48, 514), "  |  ".join(sub_parts), fill=(100, 116, 139, 255), font=font_label)
 
     return _image_to_png_bytes(img)
 
@@ -361,7 +413,7 @@ def _build_models_ini(slug: str) -> str:
 
 
 def _build_surfaces_ini() -> str:
-    """Build valid Assetto Corsa data/surfaces.ini matching 1ROAD_, 1GRASS_, and 1KERB_."""
+    """Build valid Assetto Corsa data/surfaces.ini matching 1ROAD_, 1GRASS_, 1KERB_, 1GRAVEL_, and 1WALL_."""
     return (
         "[SURFACE_0]\n"
         "KEY=ROAD\n"
@@ -410,6 +462,38 @@ def _build_surfaces_ini() -> str:
         "IS_PITLANE=0\n"
         "VIBRATION_GAIN=0.6\n"
         "VIBRATION_LENGTH=0.4\n"
+        "\n"
+        "[SURFACE_3]\n"
+        "KEY=GRAVEL\n"
+        "FRICTION=0.78\n"
+        "DAMPING=0.015\n"
+        "WAV=gravel.wav\n"
+        "WAV_PITCH=0\n"
+        "FF_EFFECT=1\n"
+        "DIRT_ADDITIVE=0.6\n"
+        "BLACK_FLAG_TIME=0\n"
+        "IS_VALID_TRACK=0\n"
+        "SIN_HEIGHT=0.02\n"
+        "SIN_LENGTH=0.5\n"
+        "IS_PITLANE=0\n"
+        "VIBRATION_GAIN=0.25\n"
+        "VIBRATION_LENGTH=0.5\n"
+        "\n"
+        "[SURFACE_4]\n"
+        "KEY=WALL\n"
+        "FRICTION=0.50\n"
+        "DAMPING=0.0\n"
+        "WAV=\n"
+        "WAV_PITCH=0\n"
+        "FF_EFFECT=0\n"
+        "DIRT_ADDITIVE=0\n"
+        "BLACK_FLAG_TIME=0\n"
+        "IS_VALID_TRACK=0\n"
+        "SIN_HEIGHT=0\n"
+        "SIN_LENGTH=0\n"
+        "IS_PITLANE=0\n"
+        "VIBRATION_GAIN=0.0\n"
+        "VIBRATION_LENGTH=0.0\n"
     )
 
 
@@ -419,6 +503,7 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
     stats = track_spec.get("stats") or {}
     origin = track_spec.get("origin") or {}
     roundabouts = track_spec.get("roundabouts") or []
+    v3_meta = _extract_v3_metadata(track_spec)
     length_m = float(stats.get("length_m", 0.0))
     road_width = float(track_spec.get("road_width", 7.0))
     gain_m = float(stats.get("elevation_gain_m", 0.0))
@@ -430,11 +515,28 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
     tags = ["point to point", "touge", "rally", "mountain", "generated"]
     if isinstance(roundabouts, list) and len(roundabouts) > 0:
         tags.append("roundabout")
+    if v3_meta["elevation_source"] == "ign_mdt05":
+        tags.append("lidar")
+    if v3_meta["ortho_source"] in ("ign_pnoa", "esri_world_imagery"):
+        tags.append("orthophoto")
+    if v3_meta["building_count"] > 0 or v3_meta["tree_count"] > 0:
+        tags.append("scenery")
 
     desc = (
         f"Tramo punto a punto generado automáticamente ({length_m:.0f} m, "
         f"desnivel positivo {gain_m:.0f} m, pendiente máx. {max_grade:.1f}%)."
     )
+    meta_bits: list[str] = []
+    if v3_meta["elevation_source"]:
+        meta_bits.append(f"elevación {_format_source_label(v3_meta['elevation_source'])}")
+    if v3_meta["ortho_source"]:
+        meta_bits.append(f"ortofoto {_format_source_label(v3_meta['ortho_source'])}")
+    if v3_meta["building_count"] > 0 or v3_meta["tree_count"] > 0:
+        meta_bits.append(
+            f"escenario ({v3_meta['building_count']} edificios, {v3_meta['tree_count']} árboles)"
+        )
+    if meta_bits:
+        desc += " Fuentes: " + ", ".join(meta_bits) + "."
     if used_fallback:
         desc += " Incluye perfil de demostración/fallback offline."
 
@@ -481,8 +583,10 @@ def _build_readme_kseditor(
             "3. Selecciona el circuito en modo Practice o Hotlap y sal a rodar.\n\n"
             "Objetos incluidos en el .kn5:\n"
             "   - 1ROAD_asphalt / 1ROAD_roundabout_* (superficie ROAD)\n"
+            "   - 1GRAVEL_shoulder                   (superficie GRAVEL)\n"
             "   - 1GRASS_terrain / 1GRASS_island_*   (superficie GRASS)\n"
             "   - 1KERB_island_*                     (superficie KERB)\n"
+            "   - 1WALL_guardrail / 1WALL_buildings  (superficie WALL)\n"
             "   - Empties: AC_START_0, AC_PIT_0, AC_HOTLAP_START_0,\n"
             "     AC_TIME_0_L, AC_TIME_0_R, AC_TIME_1_L, AC_TIME_1_R\n\n"
             f"{fbx_note}\n"
