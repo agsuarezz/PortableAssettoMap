@@ -368,11 +368,17 @@ class TestFetchOsmScenery:
 
         overpass_called = False
 
+        def fake_get(url: str, *args, **kwargs):
+            # Force live Catastro WFS to return empty/unavailable so this test
+            # stays hermetic and exercises the mocked Overpass fallback path.
+            return _FakeResponse(content=b"", status_code=503)
+
         def fake_post(url: str, *args, **kwargs):
             nonlocal overpass_called
             overpass_called = True
             return _FakeResponse(payload=overpass_payload, status_code=200)
 
+        monkeypatch.setattr(scenery_pipeline.requests, "get", fake_get)
         monkeypatch.setattr(scenery_pipeline.requests, "post", fake_post)
 
         scenery = scenery_pipeline.fetch_osm_scenery(
