@@ -186,11 +186,7 @@ class TestPnoaWmtsAndOrthoimage:
         ):
             assert token in concrete_url, f"Missing {token!r} in PNOA WMTS URL: {concrete_url}"
 
-        # Also verify placeholder tokens when string placeholders are passed or template exists.
-        try:
-            template_url = scenery_pipeline.build_pnoa_wmts_url("{z}", "{x}", "{y}")  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            template_url = getattr(scenery_pipeline, "PNOA_WMTS_URL", "")
+        template_url = scenery_pipeline.PNOA_WMTS_URL_TEMPLATE
         for placeholder in ("{z}", "{y}", "{x}"):
             assert placeholder in template_url, (
                 f"Expected placeholder {placeholder!r} in PNOA WMTS template: {template_url}"
