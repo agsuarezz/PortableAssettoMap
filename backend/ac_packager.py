@@ -2,8 +2,8 @@
 
 Produces a ready-to-import ZIP archive structured under
 ``content/tracks/<slug>/`` with forward-slash archive paths, generated map and
-UI imagery (Pillow), AC configuration INIs, ``ui_track.json``, optional FBX
-mesh, and Spanish ksEditor instructions.
+UI imagery (Pillow), AC configuration INIs, ``ui_track.json``, optional direct
+``.kn5`` + ``models.ini``, optional ``.fbx`` mesh, and Spanish instructions.
 """
 
 from __future__ import annotations
@@ -75,11 +75,74 @@ def _extract_ac_xz(points: list[dict[str, Any]]) -> tuple[list[float], list[floa
     return xs, zs, elevs, dists
 
 
-def _render_map_and_ini(points: list[dict[str, Any]]) -> tuple[bytes, str]:
+def _extract_roundabout_rings_ac_xz(
+    roundabouts: list[dict[str, Any]] | None,
+) -> tuple[list[list[tuple[float, float]]], list[float], list[float]]:
+    """Convert roundabout rings to AC (X, Z) polylines and collect bound coordinates."""
+    if not isinstance(roundabouts, list):
+        return [], [], []
+
+    rings: list[list[tuple[float, float]]] = []
+    bound_xs: list[float] = []
+    bound_zs: list[float] = []
+
+    for rb in roundabouts:
+        if not isinstance(rb, dict):
+            continue
+        raw_ring = rb.get("ring_points")
+        ring_ac: list[tuple[float, float]] = []
+        if isinstance(raw_ring, list) and len(raw_ring) >= 3:
+            for pt in raw_ring:
+                if isinstance(pt, dict):
+                    rx = float(pt["x"])
+                    ry = float(pt["y"])
+                elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    rx = float(pt[0])
+                    ry = float(pt[1])
+                else:
+                    continue
+                ring_ac.append((rx, -ry))
+            if ring_ac and ring_ac[0] != ring_ac[-1]:
+                ring_ac.append(ring_ac[0])
+        elif "center_x" in rb and "center_y" in rb:
+            cx = float(rb["center_x"])
+            cy = float(rb["center_y"])
+            radius = float(rb.get("radius", 12.0))
+            segs = 36
+            for s in range(segs + 1):
+                ang = (s / float(segs)) * 2.0 * math.pi
+                ring_ac.append((cx + radius * math.cos(ang), -(cy + radius * math.sin(ang))))
+
+        if ring_ac:
+            rings.append(ring_ac)
+            for rx, rz in ring_ac:
+                bound_xs.append(rx)
+                bound_zs.append(rz)
+
+        # Ensure bounds include the full outer radius of the roundabout asphalt.
+        if "center_x" in rb and "center_y" in rb:
+            cx = float(rb["center_x"])
+            cy = float(rb["center_y"])
+            radius = float(rb.get("radius", 12.0))
+            rb_width = float(rb.get("road_width", 7.0))
+            outer_r = float(rb.get("outer_radius", radius + rb_width * 0.5))
+            bound_xs.extend((cx - outer_r, cx + outer_r))
+            bound_zs.extend((-cy - outer_r, -cy + outer_r))
+
+    return rings, bound_xs, bound_zs
+
+
+def _render_map_and_ini(
+    points: list[dict[str, Any]],
+    roundabouts: list[dict[str, Any]] | None = None,
+) -> tuple[bytes, str]:
     """Generate top-down track map.png and matching data/map.ini."""
     xs, zs, _, _ = _extract_ac_xz(points)
-    min_x, max_x = min(xs), max(xs)
-    min_z, max_z = min(zs), max(zs)
+    rb_rings, rb_xs, rb_zs = _extract_roundabout_rings_ac_xz(roundabouts)
+    all_xs = xs + rb_xs
+    all_zs = zs + rb_zs
+    min_x, max_x = min(all_xs), max(all_xs)
+    min_z, max_z = min(all_zs), max(all_zs)
     span_x = max(max_x - min_x, 1.0)
     span_z = max(max_z - min_z, 1.0)
 
@@ -97,16 +160,23 @@ def _render_map_and_ini(points: list[dict[str, Any]]) -> tuple[bytes, str]:
     x_offset = -min_x + ((width - (span_x / scale_factor)) * 0.5) * scale_factor
     z_offset = -min_z + ((height - (span_z / scale_factor)) * 0.5) * scale_factor
 
-    coords = [
-        ((x + x_offset) / scale_factor, (z + z_offset) / scale_factor)
-        for x, z in zip(xs, zs)
-    ]
+    def _to_px(x: float, z: float) -> tuple[float, float]:
+        return ((x + x_offset) / scale_factor, (z + z_offset) / scale_factor)
+
+    coords = [_to_px(x, z) for x, z in zip(xs, zs)]
+    rb_px_rings = [[_to_px(rx, rz) for rx, rz in ring] for ring in rb_rings]
 
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
+    for ring_px in rb_px_rings:
+        draw.line(ring_px, fill=(10, 12, 16, 175), width=14, joint="curve")
     if len(coords) >= 2:
         draw.line(coords, fill=(10, 12, 16, 175), width=16, joint="curve")
+
+    for ring_px in rb_px_rings:
+        draw.line(ring_px, fill=(248, 250, 252, 255), width=7, joint="curve")
+    if len(coords) >= 2:
         draw.line(coords, fill=(248, 250, 252, 255), width=8, joint="curve")
         # Subtle start/finish markers (green start, red finish).
         sx, sy = coords[0]
@@ -128,11 +198,18 @@ def _render_map_and_ini(points: list[dict[str, Any]]) -> tuple[bytes, str]:
     return _image_to_png_bytes(img), map_ini
 
 
-def _render_outline_png(points: list[dict[str, Any]], size: int = 512) -> bytes:
-    """Generate crisp white track outline on transparent 512x512 canvas."""
+def _render_outline_png(
+    points: list[dict[str, Any]],
+    roundabouts: list[dict[str, Any]] | None = None,
+    size: int = 512,
+) -> bytes:
+    """Generate crisp white track outline (including roundabouts) on transparent canvas."""
     xs, zs, _, _ = _extract_ac_xz(points)
-    min_x, max_x = min(xs), max(xs)
-    min_z, max_z = min(zs), max(zs)
+    rb_rings, rb_xs, rb_zs = _extract_roundabout_rings_ac_xz(roundabouts)
+    all_xs = xs + rb_xs
+    all_zs = zs + rb_zs
+    min_x, max_x = min(all_xs), max(all_xs)
+    min_z, max_z = min(all_zs), max(all_zs)
     span_x = max(max_x - min_x, 1.0)
     span_z = max(max_z - min_z, 1.0)
 
@@ -141,19 +218,22 @@ def _render_outline_png(points: list[dict[str, Any]], size: int = 512) -> bytes:
     offset_x = (size - span_x * scale) * 0.5
     offset_y = (size - span_z * scale) * 0.5
 
-    coords = [
-        (offset_x + (x - min_x) * scale, offset_y + (z - min_z) * scale)
-        for x, z in zip(xs, zs)
-    ]
+    def _to_px(x: float, z: float) -> tuple[float, float]:
+        return (offset_x + (x - min_x) * scale, offset_y + (z - min_z) * scale)
+
+    coords = [_to_px(x, z) for x, z in zip(xs, zs)]
+    rb_px_rings = [[_to_px(rx, rz) for rx, rz in ring] for ring in rb_rings]
 
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
+    for ring_px in rb_px_rings:
+        draw.line(ring_px, fill=(255, 255, 255, 255), width=8, joint="curve")
     if len(coords) >= 2:
         draw.line(coords, fill=(255, 255, 255, 255), width=10, joint="curve")
     return _image_to_png_bytes(img)
 
 
-def _render_preview_png(track_spec: dict[str, Any]) -> bytes:
+def _render_preview_png(track_spec: dict[str, Any], has_kn5: bool = False) -> bytes:
     """Generate a clean 1022x575 Content Manager preview card."""
     width, height = 1022, 575
     img = Image.new("RGBA", (width, height), (14, 18, 26, 255))
@@ -171,13 +251,17 @@ def _render_preview_png(track_spec: dict[str, Any]) -> bytes:
     draw.rectangle((0, 0, width, 6), fill=(239, 68, 68, 255))
 
     points = track_spec.get("points") or [{"x": 0.0, "y": 0.0, "z": 0.0, "distance": 0.0}]
+    roundabouts = track_spec.get("roundabouts") or []
     xs, zs, elevs, dists = _extract_ac_xz(points)
+    rb_rings, rb_xs, rb_zs = _extract_roundabout_rings_ac_xz(roundabouts)
 
     # Left panel: route silhouette.
     map_box = (48, 96, 560, 444)
     draw.rounded_rectangle(map_box, radius=14, fill=(22, 29, 41, 220), outline=(51, 65, 85, 255), width=2)
-    min_x, max_x = min(xs), max(xs)
-    min_z, max_z = min(zs), max(zs)
+    all_xs = xs + rb_xs
+    all_zs = zs + rb_zs
+    min_x, max_x = min(all_xs), max(all_xs)
+    min_z, max_z = min(all_zs), max(all_zs)
     span_x = max(max_x - min_x, 1.0)
     span_z = max(max_z - min_z, 1.0)
     box_w = map_box[2] - map_box[0] - 56
@@ -185,9 +269,21 @@ def _render_preview_png(track_spec: dict[str, Any]) -> bytes:
     scale = min(box_w / span_x, box_h / span_z)
     ox = map_box[0] + 28 + (box_w - span_x * scale) * 0.5
     oy = map_box[1] + 28 + (box_h - span_z * scale) * 0.5
-    coords = [(ox + (x - min_x) * scale, oy + (z - min_z) * scale) for x, z in zip(xs, zs)]
+
+    def _to_px(x: float, z: float) -> tuple[float, float]:
+        return (ox + (x - min_x) * scale, oy + (z - min_z) * scale)
+
+    coords = [_to_px(x, z) for x, z in zip(xs, zs)]
+    rb_px_rings = [[_to_px(rx, rz) for rx, rz in ring] for ring in rb_rings]
+
+    for ring_px in rb_px_rings:
+        draw.line(ring_px, fill=(248, 113, 113, 95), width=10, joint="curve")
     if len(coords) >= 2:
         draw.line(coords, fill=(248, 113, 113, 95), width=12, joint="curve")
+
+    for ring_px in rb_px_rings:
+        draw.line(ring_px, fill=(248, 250, 252, 255), width=4, joint="curve")
+    if len(coords) >= 2:
         draw.line(coords, fill=(248, 250, 252, 255), width=5, joint="curve")
         sx, sy = coords[0]
         fx, fy = coords[-1]
@@ -243,14 +339,29 @@ def _render_preview_png(track_spec: dict[str, Any]) -> bytes:
     # Footer metadata.
     lat = float(origin.get("lat", 0.0))
     lon = float(origin.get("lon", 0.0))
-    footer = f"Point-to-Point  |  Coords: {lat:.4f}, {lon:.4f}  |  Generado para Assetto Corsa / ksEditor"
+    status_label = (
+        "Listo para Content Manager (.kn5)"
+        if has_kn5
+        else "Generado para Assetto Corsa / ksEditor"
+    )
+    footer = f"Point-to-Point  |  Coords: {lat:.4f}, {lon:.4f}  |  {status_label}"
     draw.text((48, 492), footer, fill=(148, 163, 184, 255), font=font_sub)
 
     return _image_to_png_bytes(img)
 
 
+def _build_models_ini(slug: str) -> str:
+    """Build valid Assetto Corsa models.ini pointing to the exported KN5 file."""
+    return (
+        "[MODEL_0]\n"
+        f"FILE={slug}.kn5\n"
+        "POSITION=0,0,0\n"
+        "ROTATION=0,0,0\n"
+    )
+
+
 def _build_surfaces_ini() -> str:
-    """Build valid Assetto Corsa data/surfaces.ini matching 1ROAD_ and 1GRASS_."""
+    """Build valid Assetto Corsa data/surfaces.ini matching 1ROAD_, 1GRASS_, and 1KERB_."""
     return (
         "[SURFACE_0]\n"
         "KEY=ROAD\n"
@@ -283,6 +394,22 @@ def _build_surfaces_ini() -> str:
         "IS_PITLANE=0\n"
         "VIBRATION_GAIN=0.4\n"
         "VIBRATION_LENGTH=0.6\n"
+        "\n"
+        "[SURFACE_2]\n"
+        "KEY=KERB\n"
+        "FRICTION=0.92\n"
+        "DAMPING=0\n"
+        "WAV=kerb.wav\n"
+        "WAV_PITCH=0\n"
+        "FF_EFFECT=1\n"
+        "DIRT_ADDITIVE=0\n"
+        "BLACK_FLAG_TIME=0\n"
+        "IS_VALID_TRACK=1\n"
+        "SIN_HEIGHT=0.02\n"
+        "SIN_LENGTH=0.3\n"
+        "IS_PITLANE=0\n"
+        "VIBRATION_GAIN=0.6\n"
+        "VIBRATION_LENGTH=0.4\n"
     )
 
 
@@ -291,6 +418,7 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
     name = str(track_spec.get("name") or slug.replace("_", " ").title())
     stats = track_spec.get("stats") or {}
     origin = track_spec.get("origin") or {}
+    roundabouts = track_spec.get("roundabouts") or []
     length_m = float(stats.get("length_m", 0.0))
     road_width = float(track_spec.get("road_width", 7.0))
     gain_m = float(stats.get("elevation_gain_m", 0.0))
@@ -298,6 +426,10 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
     lat = float(origin.get("lat", 0.0))
     lon = float(origin.get("lon", 0.0))
     used_fallback = bool(track_spec.get("used_fallback", False))
+
+    tags = ["point to point", "touge", "rally", "mountain", "generated"]
+    if isinstance(roundabouts, list) and len(roundabouts) > 0:
+        tags.append("roundabout")
 
     desc = (
         f"Tramo punto a punto generado automáticamente ({length_m:.0f} m, "
@@ -309,7 +441,7 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
     return {
         "name": name,
         "description": desc,
-        "tags": ["point to point", "touge", "rally", "mountain", "generated"],
+        "tags": tags,
         "geotags": [f"{lat:.5f} N" if lat >= 0 else f"{abs(lat):.5f} S", f"{lon:.5f} E" if lon >= 0 else f"{abs(lon):.5f} W"],
         "country": "Custom",
         "city": "Generated Stage",
@@ -322,8 +454,40 @@ def _build_ui_track_json(track_spec: dict[str, Any], slug: str) -> dict[str, Any
     }
 
 
-def _build_readme_kseditor(slug: str, name: str, has_fbx: bool) -> str:
-    """Build concise Spanish instructions for exporting FBX -> KN5 in ksEditor."""
+def _build_readme_kseditor(
+    slug: str,
+    name: str,
+    has_fbx: bool,
+    has_kn5: bool = False,
+) -> str:
+    """Build concise Spanish installation/import instructions."""
+    if has_kn5:
+        fbx_note = (
+            f"Además se incluye el archivo fuente opcional content/tracks/{slug}/{slug}.fbx "
+            "por si deseas editar el tramo en Blender o ksEditor."
+            if has_fbx
+            else "Nota: Este paquete se generó sin archivo .fbx fuente adicional."
+        )
+        return (
+            f"INSTALACIÓN DIRECTA EN CONTENT MANAGER — {name}\n"
+            "============================================================\n\n"
+            f"Archivo listo para jugar: content/tracks/{slug}/{slug}.kn5\n"
+            f"Manifiesto incluido: content/tracks/{slug}/models.ini\n\n"
+            "Este archivo .zip ya contiene el modelo .kn5 binario generado automáticamente.\n"
+            "NO es necesario abrir ksEditor manualmente.\n\n"
+            "1. Arrastra este archivo .zip directamente sobre la ventana de Content Manager\n"
+            "   (o descomprime content/tracks/" + f"{slug}/ dentro de tu instalación de Assetto Corsa).\n"
+            "2. En Content Manager, pulsa 'Install' para completar la instalación.\n"
+            "3. Selecciona el circuito en modo Practice o Hotlap y sal a rodar.\n\n"
+            "Objetos incluidos en el .kn5:\n"
+            "   - 1ROAD_asphalt / 1ROAD_roundabout_* (superficie ROAD)\n"
+            "   - 1GRASS_terrain / 1GRASS_island_*   (superficie GRASS)\n"
+            "   - 1KERB_island_*                     (superficie KERB)\n"
+            "   - Empties: AC_START_0, AC_PIT_0, AC_HOTLAP_START_0,\n"
+            "     AC_TIME_0_L, AC_TIME_0_R, AC_TIME_1_L, AC_TIME_1_R\n\n"
+            f"{fbx_note}\n"
+        )
+
     fbx_note = (
         f"Archivo incluido: content/tracks/{slug}/{slug}.fbx"
         if has_fbx
@@ -338,7 +502,8 @@ def _build_readme_kseditor(slug: str, name: str, has_fbx: bool) -> str:
         "3. Verifica los objetos importados:\n"
         "   - 1ROAD_asphalt  (malla física de carretera -> superficie ROAD)\n"
         "   - 1GRASS_terrain (malla física de arcén/terreno -> superficie GRASS)\n"
-        "   - Empties: AC_START_0, AC_PIT_0, AC_TIME_0_L, AC_TIME_0_R, AC_TIME_1_L, AC_TIME_1_R\n"
+        "   - Empties: AC_START_0, AC_PIT_0, AC_HOTLAP_START_0,\n"
+        "     AC_TIME_0_L, AC_TIME_0_R, AC_TIME_1_L, AC_TIME_1_R\n"
         "4. Revisa la orientación de los empties (si el coche mira al revés, gira AC_START_0\n"
         "   y AC_PIT_0 180 grados en el eje Y dentro de ksEditor o antes de exportar).\n"
         "5. Asigna los shaders deseados (ej. ksPerPixel para carretera y terreno) y texturas.\n"
@@ -353,6 +518,7 @@ def package_track(
     track_spec: dict,
     fbx_path: str | Path | None,
     output_zip_path: str | Path,
+    kn5_path: str | Path | None = None,
     extra_files: dict[str, Path] | None = None,
 ) -> Path:
     """Package a generated Assetto Corsa track into a Content Manager-ready ZIP.
@@ -361,6 +527,9 @@ def package_track(
         track_spec: Track specification dictionary (Contract B).
         fbx_path: Optional path to the exported ``<slug>.fbx`` mesh.
         output_zip_path: Destination path for the resulting ``.zip`` archive.
+        kn5_path: Optional path to the exported ``<slug>.kn5`` binary model.
+            When provided and present on disk, both ``<slug>.kn5`` and
+            ``models.ini`` are included for direct Content Manager import.
         extra_files: Optional mapping of archive-relative path -> source Path.
 
     Returns:
@@ -371,6 +540,8 @@ def package_track(
     points = track_spec.get("points")
     if not isinstance(points, list) or len(points) < 2:
         raise ValueError("track_spec['points'] must contain at least 2 points.")
+
+    roundabouts = track_spec.get("roundabouts") or []
 
     # Touch contract keys explicitly for clarity and consistency with gis_pipeline.
     _ = (
@@ -385,17 +556,23 @@ def package_track(
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     root_prefix = f"content/tracks/{slug}"
 
-    map_png_bytes, map_ini_text = _render_map_and_ini(points)
-    outline_png_bytes = _render_outline_png(points)
-    preview_png_bytes = _render_preview_png(track_spec)
-    surfaces_ini_text = _build_surfaces_ini()
-    ui_track_data = _build_ui_track_json(track_spec, slug)
-
+    kn5_file = Path(kn5_path) if kn5_path is not None else None
+    include_kn5 = bool(kn5_file is not None and kn5_file.is_file())
     fbx_file = Path(fbx_path) if fbx_path is not None else None
     include_fbx = bool(fbx_file is not None and fbx_file.is_file())
-    readme_text = _build_readme_kseditor(slug, name, include_fbx)
+
+    map_png_bytes, map_ini_text = _render_map_and_ini(points, roundabouts=roundabouts)
+    outline_png_bytes = _render_outline_png(points, roundabouts=roundabouts)
+    preview_png_bytes = _render_preview_png(track_spec, has_kn5=include_kn5)
+    surfaces_ini_text = _build_surfaces_ini()
+    ui_track_data = _build_ui_track_json(track_spec, slug)
+    readme_text = _build_readme_kseditor(slug, name, include_fbx, has_kn5=include_kn5)
 
     with zipfile.ZipFile(out_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if include_kn5 and kn5_file is not None:
+            zf.write(kn5_file, arcname=_normalize_arc_path(f"{root_prefix}/{slug}.kn5"))
+            zf.writestr(_normalize_arc_path(f"{root_prefix}/models.ini"), _build_models_ini(slug))
+
         if include_fbx and fbx_file is not None:
             zf.write(fbx_file, arcname=_normalize_arc_path(f"{root_prefix}/{slug}.fbx"))
 

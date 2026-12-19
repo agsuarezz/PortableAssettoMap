@@ -25,8 +25,17 @@ from mathutils import Vector
 ROAD_MESH_NAME = "1ROAD_asphalt"
 TERRAIN_MESH_NAME = "1GRASS_terrain"
 ROAD_MATERIAL_NAME = "ROAD_asphalt"
+ROAD_ROUNDABOUT_MATERIAL_NAME = "ROAD_roundabout"
 TERRAIN_MATERIAL_NAME = "GRASS_terrain"
+KERB_MATERIAL_NAME = "KERB_roundabout"
 EMPTY_HEIGHT_ABOVE_ROAD = 0.8
+ROUNDABOUT_SEGMENTS = 48
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from kn5_exporter import export_scene_to_kn5
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -307,6 +316,214 @@ def _terrain_undulation(distance: float, lateral_abs: float, side_sign: float) -
     return (0.45 * wave_a + 0.35 * wave_b) * min(lateral_abs / 25.0, 1.0)
 
 
+def _depress_for_roundabouts(
+    x: float,
+    y: float,
+    z: float,
+    roundabouts: list[dict[str, float]] | None,
+) -> float:
+    """Lower terrain vertices inside/around any roundabout footprint to avoid clipping."""
+    if not roundabouts:
+        return z
+    out_z = z
+    for rb in roundabouts:
+        dx = x - rb["center_x"]
+        dy = y - rb["center_y"]
+        if dx * dx + dy * dy <= (rb["outer_radius"] + 1.5) ** 2:
+            out_z = min(out_z, rb["z"] - 0.40)
+    return out_z
+
+
+def _normalize_roundabouts(raw_roundabouts: Any) -> list[dict[str, float]]:
+    """Normalize roundabout spec dicts into clean numeric records."""
+    if not isinstance(raw_roundabouts, list):
+        return []
+    result: list[dict[str, float]] = []
+    for rb in raw_roundabouts:
+        if not isinstance(rb, dict):
+            continue
+        cx = float(rb["center_x"])
+        cy = float(rb["center_y"])
+        rz = float(rb.get("z", 0.0))
+        radius = float(rb.get("radius", 12.0))
+        rb_width = max(float(rb.get("road_width", 7.0)), 2.0)
+        inner_r = float(rb.get("inner_radius", max(radius - rb_width * 0.5, 1.5)))
+        outer_r = float(rb.get("outer_radius", max(radius + rb_width * 0.5, inner_r + 2.0)))
+        if outer_r <= inner_r + 0.5:
+            outer_r = inner_r + max(rb_width, 2.0)
+        result.append(
+            {
+                "center_x": cx,
+                "center_y": cy,
+                "z": rz,
+                "radius": radius,
+                "road_width": rb_width,
+                "inner_radius": inner_r,
+                "outer_radius": outer_r,
+            }
+        )
+    return result
+
+
+def build_roundabout_meshes(
+    raw_roundabouts: Any,
+    segments: int = ROUNDABOUT_SEGMENTS,
+) -> list[str]:
+    """Build 3D asphalt ring, beveled curb, and crowned grass island per roundabout."""
+    roundabouts = _normalize_roundabouts(raw_roundabouts)
+    if not roundabouts:
+        return []
+
+    rb_road_mat = create_principled_material(
+        ROAD_ROUNDABOUT_MATERIAL_NAME,
+        base_color=(0.11, 0.115, 0.125, 1.0),
+        roughness=0.78,
+        specular=0.22,
+    )
+    kerb_mat = create_principled_material(
+        KERB_MATERIAL_NAME,
+        base_color=(0.75, 0.16, 0.14, 1.0),
+        roughness=0.65,
+        specular=0.28,
+    )
+    grass_mat = bpy.data.materials.get(TERRAIN_MATERIAL_NAME) or create_principled_material(
+        TERRAIN_MATERIAL_NAME,
+        base_color=(0.18, 0.28, 0.12, 1.0),
+        roughness=0.92,
+        specular=0.10,
+    )
+
+    created_names: list[str] = []
+    segs = max(int(segments), 24)
+    two_pi = 2.0 * math.pi
+
+    for idx, rb in enumerate(roundabouts):
+        cx = rb["center_x"]
+        cy = rb["center_y"]
+        rz = rb["z"]
+        r_in = rb["inner_radius"]
+        r_out = rb["outer_radius"]
+        r_mid = 0.5 * (r_in + r_out)
+        safe_width = max(r_out - r_in, 1.0)
+        circumference = two_pi * r_mid
+
+        # 1. Asphalt ring: 1ROAD_roundabout_<i> (sits slightly above base z to avoid z-fighting)
+        road_z = rz + 0.008
+        r_verts: list[tuple[float, float, float]] = []
+        r_uvs: list[tuple[float, float]] = []
+        r_faces: list[tuple[int, int, int, int]] = []
+        for s in range(segs + 1):
+            t = s / float(segs)
+            angle = t * two_pi
+            ca = math.cos(angle)
+            sa = math.sin(angle)
+            v_coord = (t * circumference) / safe_width
+            r_verts.append((cx + r_in * ca, cy + r_in * sa, road_z))
+            r_uvs.append((0.0, v_coord))
+            r_verts.append((cx + r_out * ca, cy + r_out * sa, road_z))
+            r_uvs.append((1.0, v_coord))
+
+        for s in range(segs):
+            i0 = s * 2
+            o0 = i0 + 1
+            i1 = (s + 1) * 2
+            o1 = i1 + 1
+            # CCW in XY viewed from +Z -> upward (+Z) normal.
+            r_faces.append((i0, o0, o1, i1))
+
+        road_rb_name = f"1ROAD_roundabout_{idx}"
+        _build_mesh_object(road_rb_name, r_verts, r_faces, r_uvs, rb_road_mat)
+        created_names.append(road_rb_name)
+
+        # 2. Beveled concrete curb: 1KERB_island_<i>
+        k_inner = max(0.30, r_in - 0.65)
+        k_top = max(k_inner + 0.15, r_in - 0.25)
+        k_bevel = max(k_top + 0.08, r_in - 0.08)
+        k_outer = max(k_bevel + 0.05, r_in + 0.05)
+        kerb_profile = [
+            (k_inner, rz + 0.12, 0.0),
+            (k_top, rz + 0.12, 0.45),
+            (k_bevel, rz + 0.075, 0.78),
+            (k_outer, road_z, 1.0),
+        ]
+        k_cols = len(kerb_profile)
+        k_circumference = two_pi * max(r_in - 0.25, 0.5)
+        k_verts: list[tuple[float, float, float]] = []
+        k_uvs: list[tuple[float, float]] = []
+        k_faces: list[tuple[int, int, int, int]] = []
+        for s in range(segs + 1):
+            t = s / float(segs)
+            angle = t * two_pi
+            ca = math.cos(angle)
+            sa = math.sin(angle)
+            v_coord = (t * k_circumference) / 2.0
+            for rad, pz, u_coord in kerb_profile:
+                k_verts.append((cx + rad * ca, cy + rad * sa, pz))
+                k_uvs.append((u_coord, v_coord))
+
+        for s in range(segs):
+            row0 = s * k_cols
+            row1 = (s + 1) * k_cols
+            for k in range(k_cols - 1):
+                a = row0 + k
+                b = row0 + k + 1
+                c = row1 + k + 1
+                d = row1 + k
+                k_faces.append((a, b, c, d))
+
+        kerb_name = f"1KERB_island_{idx}"
+        _build_mesh_object(kerb_name, k_verts, k_faces, k_uvs, kerb_mat)
+        created_names.append(kerb_name)
+
+        # 3. Crowned grass island: 1GRASS_island_<i>
+        dome_radius = max(0.25, r_in - 0.55)
+        dome_rings = 4
+        dome_edge_z = rz + 0.10
+        dome_crown_h = 0.25  # Peak at rz + 0.35 m
+        g_verts: list[tuple[float, float, float]] = [(cx, cy, dome_edge_z + dome_crown_h)]
+        g_uvs: list[tuple[float, float]] = [(0.0, 0.0)]
+        g_faces: list[tuple[int, ...]] = []
+        grass_uv_scale = 8.0
+
+        ring_offsets: list[int] = []
+        for ring_i in range(1, dome_rings + 1):
+            frac = ring_i / float(dome_rings)
+            rad = dome_radius * frac
+            # Smooth dome profile peaking at center.
+            pz = dome_edge_z + dome_crown_h * (1.0 - frac * frac)
+            ring_offsets.append(len(g_verts))
+            for s in range(segs):
+                angle = (s / float(segs)) * two_pi
+                dx = rad * math.cos(angle)
+                dy = rad * math.sin(angle)
+                g_verts.append((cx + dx, cy + dy, pz))
+                g_uvs.append((dx / grass_uv_scale, dy / grass_uv_scale))
+
+        # Center cap triangles (CCW from above -> +Z normal).
+        r0_start = ring_offsets[0]
+        for s in range(segs):
+            s_next = (s + 1) % segs
+            g_faces.append((0, r0_start + s, r0_start + s_next))
+
+        # Concentric outer quad bands.
+        for ring_i in range(dome_rings - 1):
+            inner_base = ring_offsets[ring_i]
+            outer_base = ring_offsets[ring_i + 1]
+            for s in range(segs):
+                s_next = (s + 1) % segs
+                a = inner_base + s
+                b = outer_base + s
+                c = outer_base + s_next
+                d = inner_base + s_next
+                g_faces.append((a, b, c, d))
+
+        grass_island_name = f"1GRASS_island_{idx}"
+        _build_mesh_object(grass_island_name, g_verts, g_faces, g_uvs, grass_mat)
+        created_names.append(grass_island_name)
+
+    return created_names
+
+
 def build_terrain_mesh(
     points: list[dict[str, float]],
     tangents_xy: list[Vector],
@@ -314,6 +531,7 @@ def build_terrain_mesh(
     road_width: float,
     shoulder_width: float,
     terrain_margin: float,
+    roundabouts: list[dict[str, float]] | None = None,
 ) -> bpy.types.Object:
     """Build shoulder + flanking perimeter terrain mesh named 1GRASS_terrain."""
     half_w = road_width * 0.5
@@ -363,7 +581,10 @@ def build_terrain_mesh(
                     if offset_from_edge > shoulder_w
                     else 0.0
                 )
-                vertices.append((pos.x, pos.y, center.z + dz + undul))
+                vz = _depress_for_roundabouts(
+                    pos.x, pos.y, center.z + dz + undul, roundabouts
+                )
+                vertices.append((pos.x, pos.y, vz))
                 uvs.append(((side_sign * lat_mag) / uv_scale, dist / uv_scale))
 
         for i in range(len(points) - 1):
@@ -408,7 +629,10 @@ def build_terrain_mesh(
             row_center = center + tan * extend_m
             for lat_off, base_z in zip(full_offsets, full_dz):
                 pos = row_center + right * lat_off
-                vertices.append((pos.x, pos.y, center.z + base_z + drop_m))
+                vz = _depress_for_roundabouts(
+                    pos.x, pos.y, center.z + base_z + drop_m, roundabouts
+                )
+                vertices.append((pos.x, pos.y, vz))
                 uvs.append((lat_off / uv_scale, (dist + outward_sign * extend_m) / uv_scale))
 
         for r in range(len(row_lengths) - 1):
@@ -478,16 +702,16 @@ def create_ac_empty(
 ) -> bpy.types.Object:
     """Create a plain-axes Assetto Corsa empty oriented along the track tangent.
 
-    Orientation convention: local +Y aligns with the 3D track tangent (including
-    grade) and local +Z points upward. With FBX export axis_forward='-Z',
-    axis_up='Y', inspect orientation once in ksEditor if needed.
+    Assetto Corsa empties face along AC local +Z with AC local +Y pointing UP.
+    Under convert_vec3(bx, by, bz) = (bx, bz, -by), Blender local -Y maps to
+    AC local +Z, and Blender local +Z maps to AC local +Y.
     """
     empty = bpy.data.objects.new(name=name, object_data=None)
     empty.empty_display_type = "PLAIN_AXES"
     empty.empty_display_size = display_size
     empty.location = location
     empty.rotation_mode = "QUATERNION"
-    empty.rotation_quaternion = tangent_3d.to_track_quat("Y", "Z")
+    empty.rotation_quaternion = tangent_3d.to_track_quat("-Y", "Z")
     bpy.context.scene.collection.objects.link(empty)
     return empty
 
@@ -499,7 +723,7 @@ def create_ac_empties(
     road_width: float,
     shoulder_width: float,
 ) -> list[str]:
-    """Create mandatory AC_START, AC_PIT, and AC_TIME gate empties."""
+    """Create mandatory AC_START, AC_PIT, AC_HOTLAP_START, and AC_TIME gate empties."""
     half_w = road_width * 0.5
     total_len = max(points[-1]["distance"] - points[0]["distance"], 0.0)
     base_d = points[0]["distance"]
@@ -507,11 +731,13 @@ def create_ac_empties(
     if total_len >= 30.0:
         pit_d = base_d + min(6.0, total_len * 0.05)
         start_d = base_d + min(12.0, total_len * 0.12)
-        time0_d = base_d + min(16.0, total_len * 0.18)
+        hotlap_d = base_d + min(15.0, total_len * 0.15)
+        time0_d = base_d + min(18.0, total_len * 0.18)
         time1_d = base_d + max(total_len - 10.0, total_len * 0.85)
     else:
         pit_d = base_d + total_len * 0.10
         start_d = base_d + total_len * 0.22
+        hotlap_d = base_d + total_len * 0.27
         time0_d = base_d + total_len * 0.32
         time1_d = base_d + total_len * 0.88
 
@@ -528,6 +754,10 @@ def create_ac_empties(
     pos_pit, right_pit, tan_pit = sample_track_frame(points, rights, tangents_3d, pit_d)
     create_ac_empty("AC_PIT_0", pos_pit + right_pit * pit_lateral + up_offset, tan_pit)
     created.append("AC_PIT_0")
+
+    pos_hotlap, _, tan_hotlap = sample_track_frame(points, rights, tangents_3d, hotlap_d)
+    create_ac_empty("AC_HOTLAP_START_0", pos_hotlap + up_offset, tan_hotlap)
+    created.append("AC_HOTLAP_START_0")
 
     pos_t0, right_t0, tan_t0 = sample_track_frame(points, rights, tangents_3d, time0_d)
     create_ac_empty("AC_TIME_0_L", pos_t0 - right_t0 * half_w + up_offset, tan_t0)
@@ -596,9 +826,9 @@ def export_kn5_hook(output_dir: Path, slug: str, spec: dict[str, Any]) -> dict[s
         }
 
     return {
-        "enabled": False,
-        "status": "skipped",
-        "reason": "No community KN5 exporter configured (FBX ready for ksEditor)",
+        "enabled": True,
+        "status": "builtin_ok",
+        "reason": "Direct KN5 v5 exported automatically",
     }
 
 
@@ -629,30 +859,47 @@ def main(argv: list[str] | None = None) -> int:
     stats = spec.get("stats") or {}
     origin = spec.get("origin") or {}
 
+    raw_roundabouts = spec.get("roundabouts") or []
+    roundabouts = _normalize_roundabouts(raw_roundabouts)
+
     points = normalize_points(spec["points"])
     tangents_xy, rights, tangents_3d = compute_frames(points, smooth_window=2)
 
     clear_scene()
     road_obj = build_road_mesh(points, rights, road_width)
     terrain_obj = build_terrain_mesh(
-        points, tangents_xy, rights, road_width, shoulder_width, terrain_margin
+        points,
+        tangents_xy,
+        rights,
+        road_width,
+        shoulder_width,
+        terrain_margin,
+        roundabouts=roundabouts,
     )
+    roundabout_meshes = build_roundabout_meshes(raw_roundabouts)
     empties = create_ac_empties(points, rights, tangents_3d, road_width, shoulder_width)
 
     fbx_path = output_dir / f"{slug}.fbx"
     export_fbx(fbx_path)
 
+    kn5_path = output_dir / f"{slug}.kn5"
+    kn5_result = export_scene_to_kn5(kn5_path, scene=bpy.context.scene)
+
     hook_result = export_kn5_hook(output_dir, slug, spec)
 
+    all_meshes = [road_obj.name, terrain_obj.name] + roundabout_meshes
     info = {
         "slug": slug,
         "fbx_path": fbx_path.name,
-        "meshes": [road_obj.name, terrain_obj.name],
+        "kn5_path": kn5_path.name,
+        "kn5_info": kn5_result,
+        "meshes": all_meshes,
+        "roundabout_meshes": roundabout_meshes,
         "empties": empties,
         "point_count": len(points),
         "length_m": float(stats.get("length_m", points[-1]["distance"] - points[0]["distance"])),
         "origin": origin,
-        "empty_orientation": "local +Y along tangent, +Z up (FBX axis_forward='-Z', axis_up='Y')",
+        "empty_orientation": "local -Y along tangent, +Z up (AC local +Z forward, +Y up)",
         "kn5_hook_status": hook_result,
     }
     info_path = output_dir / "blender_export_info.json"
@@ -660,8 +907,9 @@ def main(argv: list[str] | None = None) -> int:
         json.dump(info, f, indent=2, ensure_ascii=False)
 
     print(
-        f"[generate_track] Exported {fbx_path.name} "
-        f"(meshes={len(info['meshes'])}, empties={len(empties)}, points={len(points)})"
+        f"[generate_track] Exported {fbx_path.name} + {kn5_path.name} "
+        f"(meshes={len(all_meshes)}, roundabouts={len(roundabouts)}, "
+        f"empties={len(empties)}, points={len(points)}, kn5_bytes={kn5_result['size_bytes']})"
     )
     return 0
 
