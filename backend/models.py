@@ -128,6 +128,7 @@ class JobStatusResponse(BaseModel):
     roundabout_count: int = 0
     elevation_source: str | None = None
     ortho_source: str | None = None
+    building_source: str | None = None
     building_count: int = 0
     tree_count: int = 0
     error: str | None = None

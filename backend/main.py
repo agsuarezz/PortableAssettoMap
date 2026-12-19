@@ -104,6 +104,7 @@ def _build_status_response(record: dict[str, Any]) -> JobStatusResponse:
         roundabout_count=int(record.get("roundabout_count", 0)),
         elevation_source=record.get("elevation_source"),
         ortho_source=record.get("ortho_source"),
+        building_source=record.get("building_source"),
         building_count=int(record.get("building_count", 0)),
         tree_count=int(record.get("tree_count", 0)),
         error=record.get("error"),
@@ -175,6 +176,7 @@ def _run_generation_job(
             roundabout_count=len(spec.get("roundabouts", [])),
             elevation_source=spec.get("elevation_source"),
             ortho_source=spec.get("ortho_source"),
+            building_source=spec.get("building_source"),
             building_count=int(stats.get("building_count", 0)),
             tree_count=int(stats.get("tree_count", 0)),
         )
@@ -323,6 +325,7 @@ def generate_track(payload: GenerateRequest) -> JobStatusResponse:
         "roundabout_count": 0,
         "elevation_source": None,
         "ortho_source": None,
+        "building_source": None,
         "building_count": 0,
         "tree_count": 0,
         "error": None,
