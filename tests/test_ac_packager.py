@@ -35,7 +35,9 @@ def _assert_valid_png(raw_bytes: bytes, label: str) -> None:
         assert img.width > 0 and img.height > 0
 
 
-def _assert_common_zip_contract(zip_path: Path, slug: str, expect_fbx: bool) -> None:
+def _assert_common_zip_contract(
+    zip_path: Path, slug: str, expect_fbx: bool, expect_kn5: bool = False
+) -> None:
     assert zip_path.is_file()
     assert zip_path.stat().st_size > 0
 
@@ -50,6 +52,8 @@ def _assert_common_zip_contract(zip_path: Path, slug: str, expect_fbx: bool) -> 
         f"{prefix}/README_KSEDITOR.txt",
     }
     fbx_entry = f"{prefix}/{slug}.fbx"
+    kn5_entry = f"{prefix}/{slug}.kn5"
+    models_ini_entry = f"{prefix}/models.ini"
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = zf.namelist()
@@ -66,6 +70,18 @@ def _assert_common_zip_contract(zip_path: Path, slug: str, expect_fbx: bool) -> 
         else:
             assert fbx_entry not in name_set
 
+        if expect_kn5:
+            assert kn5_entry in name_set, f"Missing KN5 entry {kn5_entry} in ZIP"
+            assert len(zf.read(kn5_entry)) > 0
+            assert models_ini_entry in name_set, f"Missing models.ini entry {models_ini_entry} in ZIP"
+            models_ini = zf.read(models_ini_entry).decode("utf-8")
+            assert f"FILE={slug}.kn5" in models_ini, (
+                f"Expected FILE={slug}.kn5 in models.ini, got:\n{models_ini}"
+            )
+        else:
+            assert kn5_entry not in name_set
+            assert models_ini_entry not in name_set
+
         _assert_valid_png(zf.read(f"{prefix}/map.png"), "map.png")
         _assert_valid_png(zf.read(f"{prefix}/ui/preview.png"), "ui/preview.png")
         _assert_valid_png(zf.read(f"{prefix}/ui/outline.png"), "ui/outline.png")
@@ -77,6 +93,7 @@ def _assert_common_zip_contract(zip_path: Path, slug: str, expect_fbx: bool) -> 
         surfaces_ini = zf.read(f"{prefix}/data/surfaces.ini").decode("utf-8")
         assert "KEY=ROAD" in surfaces_ini
         assert "KEY=GRASS" in surfaces_ini
+        assert "KEY=KERB" in surfaces_ini
 
         ui_track = json.loads(zf.read(f"{prefix}/ui/ui_track.json").decode("utf-8"))
         missing_ui_keys = REQUIRED_UI_KEYS - set(ui_track.keys())
@@ -84,6 +101,9 @@ def _assert_common_zip_contract(zip_path: Path, slug: str, expect_fbx: bool) -> 
 
         readme_text = zf.read(f"{prefix}/README_KSEDITOR.txt").decode("utf-8").strip()
         assert len(readme_text) > 0
+        assert "content manager" in readme_text.lower(), (
+            "README_KSEDITOR.txt should mention Content Manager drag-and-drop installation"
+        )
 
 
 def test_package_track_with_fbx(
@@ -96,7 +116,28 @@ def test_package_track_with_fbx(
         output_zip_path=out_zip,
     )
     assert Path(result) == out_zip
-    _assert_common_zip_contract(out_zip, sample_track_spec["slug"], expect_fbx=True)
+    _assert_common_zip_contract(out_zip, sample_track_spec["slug"], expect_fbx=True, expect_kn5=False)
+
+
+def test_package_track_with_kn5_and_models_ini(
+    tmp_path: Path,
+    sample_track_spec: dict,
+    dummy_fbx_path: Path,
+    dummy_kn5_path: Path,
+) -> None:
+    out_zip = tmp_path / "out" / f"{sample_track_spec['slug']}_kn5.zip"
+    result = package_track(
+        track_spec=sample_track_spec,
+        fbx_path=dummy_fbx_path,
+        kn5_path=dummy_kn5_path,
+        output_zip_path=out_zip,
+    )
+    assert Path(result) == out_zip
+    _assert_common_zip_contract(out_zip, sample_track_spec["slug"], expect_fbx=True, expect_kn5=True)
+
+    slug = sample_track_spec["slug"]
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        assert zf.read(f"content/tracks/{slug}/{slug}.kn5") == dummy_kn5_path.read_bytes()
 
 
 def test_package_track_without_fbx(tmp_path: Path, sample_track_spec: dict) -> None:

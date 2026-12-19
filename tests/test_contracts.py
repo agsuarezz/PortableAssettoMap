@@ -32,11 +32,21 @@ def test_frontend_references_api_endpoints_and_request_keys(repo_root: Path) -> 
 
     combined = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in source_files)
 
-    for endpoint in ("/generate", "/jobs/", "/health"):
+    for endpoint in ("/generate", "/jobs/", "/health", "/route/preview"):
         assert endpoint in combined, f"Frontend src does not reference endpoint {endpoint!r}"
 
-    for key in ("name", "points", "road_width", "elevation_smoothing", "offline_demo"):
-        assert key in combined, f"Frontend src does not reference request key {key!r}"
+    for key in (
+        "name",
+        "points",
+        "road_width",
+        "elevation_smoothing",
+        "offline_demo",
+        "snap_to_road",
+        "routed_points",
+        "roundabouts",
+        "kn5_exported",
+    ):
+        assert key in combined, f"Frontend src does not reference contract key {key!r}"
 
 
 def test_track_spec_contract_keys_match_across_producer_and_consumers(repo_root: Path) -> None:
